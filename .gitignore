@@ -1,0 +1,8 @@
+.env
+orders.sqlite3
+__pycache__/
+trade_history.jsonl
+logs/
+kakao_token.json
+
+계좌정보.txt
