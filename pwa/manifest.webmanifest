@@ -1,0 +1,16 @@
+{
+  "name": "stockAuto",
+  "short_name": "stockAuto",
+  "description": "RSI 자동매매 계좌 현황·이력·원칙 조회",
+  "lang": "ko",
+  "start_url": "/stockauto/balance",
+  "scope": "/stockauto/",
+  "display": "standalone",
+  "background_color": "#0d1713",
+  "theme_color": "#08110e",
+  "icons": [
+    {"src": "/stockauto/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/stockauto/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/stockauto/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

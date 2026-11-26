@@ -13,6 +13,7 @@
 - 주계좌(1)는 절대 주문하지 않습니다. 결과는 카카오톡(나와의 채팅)으로 보냅니다.
 """
 import argparse
+import atexit
 import json
 import os
 import sqlite3
@@ -20,6 +21,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+import snapshots
 from accounts import ACCOUNTS, check_account, record_trade
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 
@@ -338,7 +340,16 @@ def notify(text, dry, send_kakao):
         print(f"카카오톡 알림 실패 (토큰 만료일 수 있습니다): {exc}", flush=True)
 
 
+def snapshot_assets():
+    """실행이 끝날 때 계좌 총자산을 기록합니다(전일 대비 표시용). 실패해도 매매에는 영향이 없습니다."""
+    try:
+        snapshots.take(force=False)
+    except Exception:
+        pass
+
+
 def main():
+    atexit.register(snapshot_assets)
     parser = argparse.ArgumentParser(description="RSI(14) 미국주식 자동 매수·매도")
     parser.add_argument("action", choices=("sell", "buy"))
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")

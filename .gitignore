@@ -6,3 +6,5 @@ logs/
 kakao_token.json
 
 계좌정보.txt
+.web_secret
+asset_history.jsonl
