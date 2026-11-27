@@ -159,8 +159,8 @@ def today_label(bought, qty):
 
 def day_changes(domestic, overseas, account_key=None):
     """보유 종목별 전일 대비(평가금액 증감, 등락률)와 합계. 미국은 환율 변동을 제외한 주가 변동분입니다.
-    오늘 산 수량은 어제 보유하지 않았으므로 전일종가 대신 매입단가를 기준으로 합니다.
-    국내는 날짜별 보유 수량 기록(snapshots.previous_qtys)에서 늘어난 만큼을 오늘 매수분으로 봅니다."""
+    오늘 산 수량은 어제 보유하지 않았으므로 전일대비 0으로 계산하고(금액·기준금액 모두 제외) "당일매수"로 표시합니다.
+    미국은 응답의 당일 매수 체결 수량, 국내는 날짜별 보유 수량 기록(snapshots.previous_qtys)에서 늘어난 만큼을 오늘 매수분으로 봅니다."""
     live = Namuh("live")
     rows, parts = {}, {"kr": [0.0, 0.0], "us": [0.0, 0.0]}   # [증감 합계, 전일 평가금액 합계]
     before = snapshots.previous_qtys(account_key) if account_key else None
@@ -171,15 +171,12 @@ def day_changes(domestic, overseas, account_key=None):
             prev = _cached(("kr", code), lambda: kr_prev_close(live, code))
             qty, now = float(row.get("itg_bnc_qty") or 0), float(row.get("now_pr") or 0)
             held_now[f"kr:{code}"] = qty
-            buy_price = float(row.get("phs_pr") or 0)
             bought = min(max(qty - float(before.get(f"kr:{code}", 0)), 0.0), qty) if before is not None else 0.0
-            if bought and buy_price <= 0:
-                bought = 0.0
             held = qty - bought
-            base_value = prev * held + buy_price * bought
-            gain = (now - prev) * held + (now - buy_price) * bought
+            base_value = prev * held
+            gain = (now - prev) * held
             rows[("kr", code)] = dict(amount=gain, pct=(gain / base_value * 100) if base_value else 0.0,
-                                      per=gain / qty if qty else 0.0, today=today_label(bought, qty))
+                                      per=(now - prev) if held else 0.0, today=today_label(bought, qty))
             parts["kr"][0] += gain
             parts["kr"][1] += base_value
         except (RuntimeError, ValueError, TypeError, ZeroDivisionError):
@@ -194,14 +191,11 @@ def day_changes(domestic, overseas, account_key=None):
             # 오늘 매수 체결분은 어제 보유하지 않았으므로 전일종가 대신 매입단가를 기준으로 합니다.
             held_now[f"us:{symbol}"] = qty
             bought = min(max(float(row.get("byn_cns_qty") or 0), 0.0), qty)
-            buy_price = float(row.get("fc_phs_uit_pr") or 0)
-            if bought and buy_price <= 0:
-                bought = 0.0
             held = qty - bought
-            base_value = prev * held + buy_price * bought          # 달러 기준 기준금액
-            gain = (now - prev) * held + (now - buy_price) * bought
+            base_value = prev * held          # 달러 기준 기준금액(당일 매수분 제외)
+            gain = (now - prev) * held
             rows[("us", symbol)] = dict(amount=gain * fx, pct=(gain / base_value * 100) if base_value else 0.0,
-                                        per=gain / qty if qty else 0.0,
+                                        per=(now - prev) if held else 0.0,
                                         today=today_label(bought, qty))
             parts["us"][0] += gain * fx
             parts["us"][1] += base_value * fx
@@ -449,7 +443,7 @@ def change_cell(change, usd_per=None):
         return '<td class="numeric">—</td>'
     sub = pct(change["pct"]) + (f" · {usd_per}" if usd_per else "")
     if change.get("today"):
-        sub += f" · {change['today']}(매입가 기준)"
+        sub += f" · {change['today']}"
     return (f'<td class="numeric {tone(change["amount"])}">{signed_won(change["amount"])}'
             f'<small class="{tone(change["amount"])}">{sub}</small></td>')
 
