@@ -47,6 +47,43 @@ def previous(account):
     return older[-1] if older else None
 
 
+HOLD_FILE = ROOT / "holdings_history.jsonl"   # 종목별 보유 수량 기록(오늘 매수분 계산용)
+
+
+def _hold_rows(account):
+    if not HOLD_FILE.is_file():
+        return []
+    rows = []
+    for line in HOLD_FILE.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("account") == account:
+            rows.append(row)
+    return rows
+
+
+def record_holdings(account, qtys):
+    """종목별 보유 수량({'kr:005930': 10, 'us:QQQ': 3})을 기록합니다. 직전 기록과 같으면 건너뜁니다."""
+    qtys = {k: v for k, v in qtys.items() if v}
+    rows = _hold_rows(account)
+    if rows and rows[-1].get("qtys") == qtys and rows[-1].get("date") == datetime.now(KST).strftime("%Y-%m-%d"):
+        return False
+    now = datetime.now(KST)
+    with open(HOLD_FILE, "a", encoding="utf-8") as file:
+        file.write(json.dumps(dict(account=account, date=now.strftime("%Y-%m-%d"), time=now.strftime("%H:%M:%S"),
+                                   qtys=qtys), ensure_ascii=False) + chr(10))
+    return True
+
+
+def previous_qtys(account):
+    """오늘(KST) 이전 가장 최근 날짜의 마지막 보유 수량 기록. 기록이 없으면 None(= 오늘 매수분을 알 수 없음)."""
+    today = datetime.now(KST).strftime("%Y-%m-%d")
+    older = [r for r in _hold_rows(account) if r.get("date", "") < today]
+    return older[-1].get("qtys") or {} if older else None
+
+
 def take(force=True):
     """모든 계좌의 총자산을 조회해 기록합니다. 계좌별 결과 문장 목록을 돌려줍니다."""
     from accounts import ACCOUNTS, check_account

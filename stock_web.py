@@ -153,18 +153,35 @@ def us_closes_desc(live, symbol):
     return closes
 
 
-def day_changes(domestic, overseas):
-    """보유 종목별 전일 대비(평가금액 증감, 등락률)와 합계. 미국은 환율 변동을 제외한 주가 변동분입니다."""
+def today_label(bought, qty):
+    return ("당일매수" if bought >= qty else f"당일매수 {bought:g}주") if bought else ""
+
+
+def day_changes(domestic, overseas, account_key=None):
+    """보유 종목별 전일 대비(평가금액 증감, 등락률)와 합계. 미국은 환율 변동을 제외한 주가 변동분입니다.
+    오늘 산 수량은 어제 보유하지 않았으므로 전일종가 대신 매입단가를 기준으로 합니다.
+    국내는 날짜별 보유 수량 기록(snapshots.previous_qtys)에서 늘어난 만큼을 오늘 매수분으로 봅니다."""
     live = Namuh("live")
     rows, parts = {}, {"kr": [0.0, 0.0], "us": [0.0, 0.0]}   # [증감 합계, 전일 평가금액 합계]
+    before = snapshots.previous_qtys(account_key) if account_key else None
+    held_now = {}
     for row in (domestic[1] if domestic else []):
         code = row.get("iem_cd")
         try:
             prev = _cached(("kr", code), lambda: kr_prev_close(live, code))
             qty, now = float(row.get("itg_bnc_qty") or 0), float(row.get("now_pr") or 0)
-            rows[("kr", code)] = dict(amount=(now - prev) * qty, pct=(now / prev - 1) * 100, per=now - prev)
-            parts["kr"][0] += (now - prev) * qty
-            parts["kr"][1] += prev * qty
+            held_now[f"kr:{code}"] = qty
+            buy_price = float(row.get("phs_pr") or 0)
+            bought = min(max(qty - float(before.get(f"kr:{code}", 0)), 0.0), qty) if before is not None else 0.0
+            if bought and buy_price <= 0:
+                bought = 0.0
+            held = qty - bought
+            base_value = prev * held + buy_price * bought
+            gain = (now - prev) * held + (now - buy_price) * bought
+            rows[("kr", code)] = dict(amount=gain, pct=(gain / base_value * 100) if base_value else 0.0,
+                                      per=gain / qty if qty else 0.0, today=today_label(bought, qty))
+            parts["kr"][0] += gain
+            parts["kr"][1] += base_value
         except (RuntimeError, ValueError, TypeError, ZeroDivisionError):
             continue
     for row in (overseas[1] if overseas else []):
@@ -175,6 +192,7 @@ def day_changes(domestic, overseas):
             now = float(row.get("fc_sec_end_pr") or closes[0])
             prev = closes[1] if abs(closes[0] - now) / now < 0.002 else closes[0]
             # 오늘 매수 체결분은 어제 보유하지 않았으므로 전일종가 대신 매입단가를 기준으로 합니다.
+            held_now[f"us:{symbol}"] = qty
             bought = min(max(float(row.get("byn_cns_qty") or 0), 0.0), qty)
             buy_price = float(row.get("fc_phs_uit_pr") or 0)
             if bought and buy_price <= 0:
@@ -184,11 +202,16 @@ def day_changes(domestic, overseas):
             gain = (now - prev) * held + (now - buy_price) * bought
             rows[("us", symbol)] = dict(amount=gain * fx, pct=(gain / base_value * 100) if base_value else 0.0,
                                         per=gain / qty if qty else 0.0,
-                                        today=("당일매수" if bought >= qty else f"당일매수 {bought:g}주") if bought else "")
+                                        today=today_label(bought, qty))
             parts["us"][0] += gain * fx
             parts["us"][1] += base_value * fx
         except (RuntimeError, ValueError, TypeError, ZeroDivisionError):
             continue
+    if account_key and domestic and overseas:   # 둘 다 조회된 경우에만 기록(한쪽 실패 시 수량이 빠진 기록 방지)
+        try:
+            snapshots.record_holdings(account_key, held_now)
+        except OSError:
+            pass
     total, prev_value = parts["kr"][0] + parts["us"][0], parts["kr"][1] + parts["us"][1]
     return dict(rows=rows, kr=parts["kr"], us=parts["us"],
                 total=[total, prev_value])
@@ -208,7 +231,7 @@ def account_view(broker):
     except RuntimeError as exc:
         view["overseas_error"] = str(exc)
     try:
-        view["changes"] = day_changes(view["domestic"], view["overseas"])
+        view["changes"] = day_changes(view["domestic"], view["overseas"], broker.account_key)
     except (RuntimeError, ValueError, OSError):
         view["changes"] = None
     if view["domestic"] and view["overseas"]:   # 총자산 일별 기록과 전일 기록
