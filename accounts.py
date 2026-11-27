@@ -12,6 +12,16 @@ ACCOUNTS = {
     "2": dict(env="NHPLUG_ACCOUNT2", label="퀀트투자용", mode="live", auto=True),
 }
 
+# 자동매매(주문)는 이 계좌에만 허용합니다. 다른 계좌 번호는 어떤 옵션으로도 주문하지 못합니다.
+AUTO_ACCOUNT = "2"   # NHPLUG_ACCOUNT2 (퀀트투자용)
+
+
+def require_auto_accounts(keys):
+    """자동매매 대상 계좌가 AUTO_ACCOUNT(NHPLUG_ACCOUNT2) 하나뿐인지 확인합니다. 아니면 종료 메시지를 돌려줍니다."""
+    if not keys or any(key != AUTO_ACCOUNT for key in keys):
+        return f"자동매매는 계좌 {AUTO_ACCOUNT}(NHPLUG_ACCOUNT2, {ACCOUNTS[AUTO_ACCOUNT]['label']})에만 적용할 수 있습니다."
+    return None
+
 
 def account_no(key):
     value = os.environ.get(ACCOUNTS[key]["env"], "").strip()

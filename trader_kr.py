@@ -1,4 +1,4 @@
-"""RSI(14) 자동 매수·매도 프로그램 (퀀트투자용·모의투자용 계좌만 적용).
+"""RSI(14) 자동 매수·매도 프로그램 (퀀트투자용 계좌 NHPLUG_ACCOUNT2만 적용).
 
   python trader.py sell            # 09:30 매도 감시·주문
   python trader.py buy             # 15:20 매수 감시·주문
@@ -18,7 +18,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from accounts import ACCOUNTS, check_account, record_trade
+from accounts import ACCOUNTS, AUTO_ACCOUNT, check_account, record_trade, require_auto_accounts
 from stock_auto import LIVE, ROOT, Namuh, kakao, post
 
 KST = timezone(timedelta(hours=9))
@@ -276,7 +276,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="실행 허용 시간 검사 생략")
-    parser.add_argument("--accounts", default="2,3", help="대상 계좌 번호(기본 2,3)")
+    parser.add_argument("--accounts", default=AUTO_ACCOUNT, help="대상 계좌 번호(2=NHPLUG_ACCOUNT2만 허용)")
     args = parser.parse_args()
 
     now = datetime.now(KST)
@@ -284,9 +284,9 @@ def main():
     title = f"[자동매매 {'매도' if args.action == 'sell' else '매수'} {now:%m/%d %H:%M}" \
             f"{' DRY-RUN' if args.dry_run else ''}]"
     keys = [k.strip() for k in args.accounts.split(",") if k.strip()]
-    for key in keys:
-        if key not in ACCOUNTS or not ACCOUNTS[key]["auto"]:
-            sys.exit(f"계좌 {key}에는 자동 주문을 적용할 수 없습니다. (퀀트투자용 2, 모의투자용 3만 허용)")
+    problem = require_auto_accounts(keys)
+    if problem:
+        sys.exit(problem)
 
     start, end = WINDOWS[args.action]
     if not args.force_time and not ((now.hour, now.minute) >= start and (now.hour, now.minute) <= end):

@@ -5,7 +5,7 @@
   python trader.py sell --dry-run  # 주문 없이 판단 결과만 출력
 
 규칙
-- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(QLD)로 합니다.
+- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(TQQQ, QLD)로 합니다.
 - 매도: 신호 RSI(14) >= SELL_MIN 이면 매매 종목의 매도가능수량 전량을 지정가로 매도.
 - 매수: 신호 RSI(14) <= BUY_MAX 이면 달러 예수금 x BUDGET_RATIO(전량=100%)를 지정가로 매수(종목이 여럿이면 균등 분할).
 - 지정가는 매수=매도1호가(체결 우선), 매도=매수1호가. 호가가 현재가와 2% 넘게 벌어지면 현재가를 씁니다.
@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import snapshots
-from accounts import ACCOUNTS, check_account, record_trade
+from accounts import ACCOUNTS, AUTO_ACCOUNT, check_account, record_trade, require_auto_accounts
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 
 KST = timezone(timedelta(hours=9))
@@ -355,7 +355,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="시간·장 상태 검사 생략(점검용)")
-    parser.add_argument("--accounts", default="2", help="대상 계좌 번호(기본 2=퀀트투자용)")
+    parser.add_argument("--accounts", default=AUTO_ACCOUNT, help="대상 계좌 번호(2=NHPLUG_ACCOUNT2만 허용)")
     args = parser.parse_args()
 
     now = et_now()
@@ -363,9 +363,9 @@ def main():
     title = (f"[자동매매 {'매도' if args.action == 'sell' else '매수'} "
              f"{kst:%m/%d %H:%M} KST / {now:%H:%M} ET{' DRY-RUN' if args.dry_run else ''}]")
     keys = [k.strip() for k in args.accounts.split(",") if k.strip()]
-    for key in keys:
-        if key not in ACCOUNTS or not ACCOUNTS[key]["auto"]:
-            sys.exit(f"계좌 {key}에는 자동 주문을 적용할 수 없습니다. (퀀트투자용 2만 허용)")
+    problem = require_auto_accounts(keys)
+    if problem:
+        sys.exit(problem)
 
     start, end = WINDOWS[args.action]
     in_window = now.weekday() < 5 and start <= (now.hour, now.minute) <= end
