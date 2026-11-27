@@ -316,6 +316,24 @@ section + section {margin-top:22px}
 .up {color:var(--up)} .down {color:var(--down)}
 .empty,.notice {border-top:1px solid var(--line);padding:36px 20px;text-align:center;color:var(--muted)}
 .notice {color:var(--notice);overflow-wrap:anywhere} .notice p {margin:6px 0 0}
+.hero {background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:18px}
+.hero-label {display:block;color:var(--muted);font-size:13px;font-weight:700}
+.hero-total {display:block;font-size:32px;letter-spacing:-.03em;font-variant-numeric:tabular-nums;margin:2px 0 14px}
+.hero-stats {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.hero-stats div {background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.hero-stats span {display:block;color:var(--muted);font-size:12px;font-weight:700}
+.hero-stats strong {display:block;font-size:15px;font-variant-numeric:tabular-nums;word-break:keep-all}
+.group {background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
+.holds {list-style:none;margin:0;padding:0}
+.hold {display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:12px 18px;border-top:1px solid var(--line)}
+.h-name strong {display:block;font-size:15px}
+.h-pl {text-align:right;font-variant-numeric:tabular-nums}
+.h-pl strong {display:block;font-size:15px}
+.h-chg {grid-column:1 / -1;font-size:12px;font-variant-numeric:tabular-nums}
+.more {background:var(--surface);border:1px solid var(--line);border-radius:14px;margin-bottom:18px}
+.more summary {cursor:pointer;padding:14px 18px;font-weight:700;color:var(--muted)}
+.more .cards {grid-template-columns:repeat(2,1fr);padding:0 14px 14px}
+.more .card strong {font-size:16px}
 @media(max-width:520px) {main {padding-top:30px} form {gap:10px} label {flex:1} button {width:100%}}"""
 
 
@@ -437,19 +455,8 @@ def signed_won(value, unit="원"):
         return "—"
 
 
-def change_cell(change, usd_per=None):
-    """전일 대비 칸: 평가금액 증감(원) + 등락률. 계산하지 못했으면 —"""
-    if not change:
-        return '<td class="numeric">—</td>'
-    sub = pct(change["pct"]) + (f" · {usd_per}" if usd_per else "")
-    if change.get("today"):
-        sub += f" · {change['today']}"
-    return (f'<td class="numeric {tone(change["amount"])}">{signed_won(change["amount"])}'
-            f'<small class="{tone(change["amount"])}">{sub}</small></td>')
-
-
 def change_text(amount, base):
-    """카드용: +12,345원 (+1.00%)"""
+    """+12,345원 (+1.00%)"""
     try:
         ratio = f" ({amount / base * 100:+.2f}%)" if base else ""
         return f"{signed_won(amount)}{ratio}", tone(amount)
@@ -457,15 +464,29 @@ def change_text(amount, base):
         return "—", ""
 
 
-def holding_row(row, change=None):
-    return (f'<tr><td><strong>{e(row.get("iem_nm")) or "—"}</strong><small>{e(row.get("iem_cd"))}</small></td>'
-            f'<td class="numeric">{won(row.get("itg_bnc_qty"), "주")}</td>'
-            f'<td class="numeric">{won(row.get("phs_pr"))}</td>'
-            f'<td class="numeric">{won(row.get("now_pr"))}</td>'
-            f'<td class="numeric">{won(row.get("eal_amt"))}</td>'
-            + change_cell(change) +
-            f'<td class="numeric {tone(row.get("eal_pls_amt"))}">{won(row.get("eal_pls_amt"))}</td>'
-            f'<td class="numeric {tone(row.get("pft_rt"))}">{pct(row.get("pft_rt"))}</td></tr>')
+def qty_text(value):
+    try:
+        return f"{int(float(value)):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def hold_item(name, code, qty, value, pnl, rate, change=None):
+    """보유 종목 한 줄: 왼쪽 종목·수량·평가금액, 오른쪽 평가손익·수익률, 아래 전일 대비."""
+    chg = ""
+    if change:
+        today = f' · {e(change["today"])}' if change.get("today") else ""
+        chg = (f'<div class="h-chg {tone(change["amount"])}">전일 대비 {signed_won(change["amount"])} '
+               f'({pct(change["pct"])}){today}</div>')
+    return (f'<li class="hold"><div class="h-name"><strong>{e(name) or "—"}</strong>'
+            f'<small>{e(code)} · {qty_text(qty)}주 · 평가 {won(value)}</small></div>'
+            f'<div class="h-pl"><strong class="{tone(pnl)}">{signed_won(pnl)}</strong>'
+            f'<small class="{tone(pnl)}">{pct(rate)}</small></div>{chg}</li>')
+
+
+def hold_group(title, items_html):
+    return (f'<section class="group"><div class="result-title"><h2>{title}</h2></div>'
+            f'<ul class="holds">{items_html}</ul></section>')
 
 
 def usd(value):
@@ -479,19 +500,6 @@ def card_grid(items):
     return '<div class="cards">' + "".join(
         f'<div class="card"><span>{label}</span><strong class="{css}">{value}</strong></div>'
         for label, value, css in items) + "</div>"
-
-
-def overseas_row(row, change=None):
-    per = f'{change["per"]:+.2f}$' if change else None
-    return (f'<tr><td><strong>{e(row.get("iem_nm")) or "—"}</strong>'
-            f'<small>{e(row.get("iem_cd"))} · {e(row.get("fc_sec_trd_nat_nm"))}</small></td>'
-            f'<td class="numeric">{won(row.get("cns_bse_bnc_qty"), "주")}</td>'
-            f'<td class="numeric">{won(row.get("phs_uit_pr"))}<small>{usd(row.get("fc_phs_uit_pr"))}</small></td>'
-            f'<td class="numeric">{won(row.get("end_pr"))}<small>{usd(row.get("fc_sec_end_pr"))}</small></td>'
-            f'<td class="numeric">{won(row.get("krw_eal_amt"))}</td>'
-            + change_cell(change, per) +
-            f'<td class="numeric {tone(row.get("krw_eal_pls_amt"))}">{won(row.get("krw_eal_pls_amt"))}</td>'
-            f'<td class="numeric {tone(row.get("eal_pft_rt1"))}">{pct(row.get("eal_pft_rt1"))}</td></tr>')
 
 
 def section(title, count, body):
@@ -516,82 +524,64 @@ def render(mode, view, error, acct="1"):
         domestic, overseas = view["domestic"], view["overseas"]
         changes = view.get("changes")
         rows_change = changes["rows"] if changes else {}
+        dom_sum = domestic[0] if domestic else {}
+        ovs_sum = overseas[0] if overseas else {}
         # 통합(원화): 국내 총자산은 외화 예수금(원화환산)을 이미 포함하므로 미국 주식 평가금액만 더합니다.
         if domestic and overseas:
-            total = float(domestic[0].get("tot_aet_amt") or 0) + float(overseas[0].get("eal_amt_sum") or 0)
-            fx = next((r.get("tdt_sby_bse_xcg_rt") for r in overseas[1] if r.get("tdt_sby_bse_xcg_rt")), None)
-            cards = [("통합 총자산", won(total), ""),
-                     ("국내 총자산", won(domestic[0].get("tot_aet_amt")), ""),
-                     ("미국 주식 평가금액", won(overseas[0].get("eal_amt_sum")), ""),
-                     ("적용 환율 (USD/KRW)", f"{float(fx):,.2f}원" if fx else "—", "")]
-            note = "국내 총자산에는 외화 예수금(원화 환산)이 포함되어 있어 중복해서 더하지 않았습니다."
+            total = float(dom_sum.get("tot_aet_amt") or 0) + float(ovs_sum.get("eal_amt_sum") or 0)
+        elif domestic:
+            total = float(dom_sum.get("tot_aet_amt") or 0)
+        elif overseas:
+            total = float(ovs_sum.get("tot_aet_amt") or ovs_sum.get("eal_amt_sum") or 0)
+        else:
+            total = None
+        if total is not None:
+            pnl = (float(dom_sum.get("tot_eal_pls") or 0) if domestic else 0.0) \
+                + (float(ovs_sum.get("eal_pls_sum_amt") or 0) if overseas else 0.0)
+            cost = (float(dom_sum.get("tot_byn_amt") or 0) if domestic else 0.0) \
+                + (float(ovs_sum.get("abk_amt") or 0) if overseas else 0.0)
+            pnl_text, pnl_css = change_text(pnl, cost)
+            day_text, day_css = ("—", "")
             if changes and changes["total"][1]:
-                text, css = change_text(changes["total"][0], changes["total"][1])
-                cards.append(("보유 종목 전일 대비", text, css))
-            prev = view.get("prev_total")
-            if prev:
-                diff = total - float(prev.get("total") or 0)
-                text, css = change_text(diff, float(prev.get("total") or 0))
-                cards.append((f"총자산 전일 대비 ({prev['date'][5:]} 기록)", text, css))
-                note += " 총자산 전일 대비는 입출금도 포함한 값입니다."
-            else:
-                cards.append(("총자산 전일 대비", "기록 시작", ""))
-                note += " 총자산 전일 대비는 오늘부터 기록하며 내일부터 표시됩니다."
-            parts.append(section("통합 (원화 환산)", "", card_grid(tuple(cards)) +
-                                 f'<div class="section-note">{note}</div>'))
-        if domestic:
-            summary, holdings = domestic
-            items = (("예수금", won(summary.get("dca")), ""),
-                     ("D+1 예수금", won(summary.get("nxt_dd_dca")), ""),
-                     ("D+2 예수금", won(summary.get("nxt2_dd_dca")), ""),
-                     ("인출가능금액", won(summary.get("drn_pbl_amt")), ""),
-                     ("총자산", won(summary.get("tot_aet_amt")), ""),
-                     ("순자산", won(summary.get("nas_amt")), ""),
-                     ("총매수금액", won(summary.get("tot_byn_amt")), ""),
-                     ("총평가금액", won(summary.get("tot_eal_amt")), ""),
-                     ("총평가손익", won(summary.get("tot_eal_pls")), tone(summary.get("tot_eal_pls"))),
-                     ("수익률", pct(summary.get("pft_rt")), tone(summary.get("pft_rt"))))
-            if changes and changes["kr"][1]:
-                text, css = change_text(changes["kr"][0], changes["kr"][1])
-                items += (("보유 종목 전일 대비", text, css),)
-            if holdings:
-                table = ('<div class="table-wrap" role="region" aria-label="국내 보유 종목" tabindex="0"><table><thead><tr>'
-                         '<th scope="col">종목</th><th scope="col" class="numeric">보유 수량</th>'
-                         '<th scope="col" class="numeric">매입 단가</th><th scope="col" class="numeric">현재가</th>'
-                         '<th scope="col" class="numeric">평가 금액</th><th scope="col" class="numeric">전일 대비</th>'
-                         '<th scope="col" class="numeric">평가 손익</th><th scope="col" class="numeric">수익률</th></tr></thead><tbody>'
-                         + "".join(holding_row(r, rows_change.get(("kr", r.get("iem_cd")))) for r in holdings)
-                         + "</tbody></table></div>")
-            else:
-                table = '<div class="empty">보유 중인 국내 종목이 없습니다.</div>'
-            parts.append(section("국내주식", f"보유 {len(holdings):,}종목", card_grid(items) + table))
-        else:
+                day_text, day_css = change_text(changes["total"][0], changes["total"][1])
+            parts.append(
+                f'<section class="hero"><span class="hero-label">총자산</span>'
+                f'<strong class="hero-total">{won(total)}</strong><div class="hero-stats">'
+                f'<div><span>평가손익</span><strong class="{pnl_css}">{pnl_text}</strong></div>'
+                f'<div><span>전일 대비</span><strong class="{day_css}">{day_text}</strong></div></div></section>')
+        if domestic and domestic[1]:
+            parts.append(hold_group(f'국내주식 <span class="count">{len(domestic[1])}종목</span>', "".join(
+                hold_item(r.get("iem_nm"), r.get("iem_cd"), r.get("itg_bnc_qty"), r.get("eal_amt"),
+                          r.get("eal_pls_amt"), r.get("pft_rt"), rows_change.get(("kr", r.get("iem_cd"))))
+                for r in domestic[1])))
+        elif not domestic:
             parts.append(section("국내주식", "", error_box(view["domestic_error"])))
+        if overseas and overseas[1]:
+            parts.append(hold_group(f'미국주식 <span class="count">{len(overseas[1])}종목</span>', "".join(
+                hold_item(r.get("iem_nm"), r.get("iem_cd"), r.get("cns_bse_bnc_qty"), r.get("krw_eal_amt"),
+                          r.get("krw_eal_pls_amt"), r.get("eal_pft_rt1"), rows_change.get(("us", r.get("iem_cd"))))
+                for r in overseas[1])))
+        elif not overseas:
+            parts.append(section("미국주식", "", error_box(view["overseas_error"])))
+        if not ((domestic and domestic[1]) or (overseas and overseas[1])) and (domestic or overseas):
+            parts.append('<div class="empty">보유 중인 종목이 없습니다.</div>')
+        # 자세한 수치는 접어 둡니다(스크립트 없이 동작하는 details).
+        more = []
+        if domestic:
+            more += [("국내 총자산", won(dom_sum.get("tot_aet_amt"))), ("예수금", won(dom_sum.get("dca"))),
+                     ("D+1 예수금", won(dom_sum.get("nxt_dd_dca"))), ("D+2 예수금", won(dom_sum.get("nxt2_dd_dca"))),
+                     ("인출가능금액", won(dom_sum.get("drn_pbl_amt"))), ("순자산", won(dom_sum.get("nas_amt")))]
         if overseas:
-            summary, rows = overseas
-            items = (("평가금액", won(summary.get("eal_amt_sum")), ""),
-                     ("매입금액", won(summary.get("abk_amt")), ""),
-                     ("평가손익", won(summary.get("eal_pls_sum_amt")), tone(summary.get("eal_pls_sum_amt"))),
-                     ("수익률", pct(summary.get("krw_pft_rt")), tone(summary.get("krw_pft_rt"))),
-                     ("외화 예수금 (원화 환산)", won(summary.get("krw_dca")), ""),
-                     ("총자산", won(summary.get("tot_aet_amt")), ""))
-            if changes and changes["us"][1]:
-                text, css = change_text(changes["us"][0], changes["us"][1])
-                items += (("보유 종목 전일 대비", text, css),)
-            if rows:
-                table = ('<div class="table-wrap" role="region" aria-label="미국 보유 종목" tabindex="0"><table><thead><tr>'
-                         '<th scope="col">종목</th><th scope="col" class="numeric">보유 수량</th>'
-                         '<th scope="col" class="numeric">매입 단가 (원)</th><th scope="col" class="numeric">현재가 (원)</th>'
-                         '<th scope="col" class="numeric">평가 금액 (원)</th><th scope="col" class="numeric">전일 대비 (원)</th>'
-                         '<th scope="col" class="numeric">평가 손익 (원)</th><th scope="col" class="numeric">수익률 (환율 반영)</th></tr></thead><tbody>'
-                         + "".join(overseas_row(r, rows_change.get(("us", r.get("iem_cd")))) for r in rows)
-                         + "</tbody></table></div>")
-            else:
-                table = '<div class="empty">보유 중인 미국 종목이 없습니다.</div>'
-            parts.append(section("미국주식 (원화 환산)", f"보유 {len(rows):,}종목", card_grid(items) + table +
-                                 '<div class="section-note">금액은 적용 환율로 원화 환산한 값이며, 단가 아래 작은 글씨는 달러 기준입니다. 수익률에는 환율 변동이 반영됩니다. 전일 대비는 직전 거래일 종가 대비 주가 변동분이며 환율 변동은 제외했습니다.</div>'))
-        else:
-            parts.append(section("미국주식 (원화 환산)", "", error_box(view["overseas_error"])))
+            fx = next((r.get("tdt_sby_bse_xcg_rt") for r in overseas[1] if r.get("tdt_sby_bse_xcg_rt")), None)
+            more += [("미국 주식 평가금액", won(ovs_sum.get("eal_amt_sum"))),
+                     ("외화 예수금 (원화)", won(ovs_sum.get("krw_dca"))),
+                     ("적용 환율", f"{float(fx):,.2f}원" if fx else "—")]
+        if more:
+            parts.append('<details class="more"><summary>자세히 보기</summary>'
+                         + card_grid(tuple((label, value, "") for label, value in more))
+                         + '<div class="section-note">금액은 원화 기준입니다(미국은 적용 환율로 환산, 수익률에는 환율 변동 포함). '
+                           '국내 총자산에는 외화 예수금이 포함되어 있어 총자산에서 중복해 더하지 않았습니다. '
+                           '전일 대비는 환율 변동을 제외한 주가 변동분이고, 오늘 산 수량은 0으로 계산합니다.</div></details>')
         sections = "".join(parts)
     return f"""<!doctype html>
 <html lang="ko" data-theme="{VIEW['theme']}">
