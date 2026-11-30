@@ -19,7 +19,7 @@ AUTO_ACCOUNTS = ("1", "2")    # 미국주식 자동매매 대상: NHPLUG_ACCOUNT
 # 계좌별 RSI 규칙. 매수: RSI <= buy_max. 매도: sell_strict이면 RSI > sell_min, 아니면 RSI >= sell_min.
 RULES = {
     "1": dict(buy_max=30.0, sell_min=80.0, sell_strict=True),    # 주계좌: RSI가 80을 넘으면 전량 매도
-    "2": dict(buy_max=30.0, sell_min=70.0, sell_strict=False),   # 퀀트투자용: RSI 70 이상이면 전량 매도
+    "2": dict(buy_max=30.0, sell_min=80.0, sell_strict=False),   # 퀀트투자용: RSI 80 이상이면 전량 매도
 }
 
 
