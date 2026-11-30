@@ -8,18 +8,40 @@ HISTORY = Path(__file__).resolve().parent / "trade_history.jsonl"
 
 # key: 화면/명령에서 쓰는 번호
 ACCOUNTS = {
-    "1": dict(env="NHPLUG_ACCOUNT1", label="주계좌", mode="live", auto=False),
+    "1": dict(env="NHPLUG_ACCOUNT1", label="주계좌", mode="live", auto=True),
     "2": dict(env="NHPLUG_ACCOUNT2", label="퀀트투자용", mode="live", auto=True),
 }
 
-# 자동매매(주문)는 이 계좌에만 허용합니다. 다른 계좌 번호는 어떤 옵션으로도 주문하지 못합니다.
-AUTO_ACCOUNT = "2"   # NHPLUG_ACCOUNT2 (퀀트투자용)
+# 자동매매(주문)는 이 계좌들에만 허용합니다. 다른 계좌 번호는 어떤 옵션으로도 주문하지 못합니다.
+AUTO_ACCOUNT = "2"            # NHPLUG_ACCOUNT2 (퀀트투자용) - 기존 기본 계좌(trader_kr.py 호환)
+AUTO_ACCOUNTS = ("1", "2")    # 미국주식 자동매매 대상: NHPLUG_ACCOUNT1(주계좌), NHPLUG_ACCOUNT2(퀀트투자용)
+
+# 계좌별 RSI 규칙. 매수: RSI <= buy_max. 매도: sell_strict이면 RSI > sell_min, 아니면 RSI >= sell_min.
+RULES = {
+    "1": dict(buy_max=30.0, sell_min=80.0, sell_strict=True),    # 주계좌: RSI가 80을 넘으면 전량 매도
+    "2": dict(buy_max=30.0, sell_min=70.0, sell_strict=False),   # 퀀트투자용: RSI 70 이상이면 전량 매도
+}
 
 
-def require_auto_accounts(keys):
-    """자동매매 대상 계좌가 AUTO_ACCOUNT(NHPLUG_ACCOUNT2) 하나뿐인지 확인합니다. 아니면 종료 메시지를 돌려줍니다."""
-    if not keys or any(key != AUTO_ACCOUNT for key in keys):
-        return f"자동매매는 계좌 {AUTO_ACCOUNT}(NHPLUG_ACCOUNT2, {ACCOUNTS[AUTO_ACCOUNT]['label']})에만 적용할 수 있습니다."
+def is_buy(value, key):
+    return value <= RULES[key]["buy_max"]
+
+
+def is_sell(value, key):
+    rule = RULES[key]
+    return value > rule["sell_min"] if rule["sell_strict"] else value >= rule["sell_min"]
+
+
+def rule_text(key):
+    rule = RULES[key]
+    return f"매수 RSI ≤ {rule['buy_max']:.0f}, 매도 RSI {'>' if rule['sell_strict'] else '≥'} {rule['sell_min']:.0f}"
+
+
+def require_auto_accounts(keys, allowed=AUTO_ACCOUNTS):
+    """자동매매 대상 계좌가 허용 목록 안에 있는지 확인합니다. 아니면 종료 메시지를 돌려줍니다."""
+    if not keys or any(key not in allowed for key in keys):
+        names = ", ".join(f"{k}({ACCOUNTS[k]['env']}, {ACCOUNTS[k]['label']})" for k in allowed)
+        return f"자동매매는 계좌 {names}에만 적용할 수 있습니다."
     return None
 
 

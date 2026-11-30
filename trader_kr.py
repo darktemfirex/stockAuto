@@ -284,7 +284,7 @@ def main():
     title = f"[자동매매 {'매도' if args.action == 'sell' else '매수'} {now:%m/%d %H:%M}" \
             f"{' DRY-RUN' if args.dry_run else ''}]"
     keys = [k.strip() for k in args.accounts.split(",") if k.strip()]
-    problem = require_auto_accounts(keys)
+    problem = require_auto_accounts(keys, (AUTO_ACCOUNT,))
     if problem:
         sys.exit(problem)
 

@@ -6,8 +6,8 @@
 
 규칙
 - 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(TQQQ, QLD)로 합니다.
-- 매도: 신호 RSI(14) >= SELL_MIN 이면 매매 종목의 매도가능수량 전량을 지정가로 매도.
-- 매수: 신호 RSI(14) <= BUY_MAX 이면 달러 예수금 x BUDGET_RATIO(전량=100%)를 지정가로 매수(종목이 여럿이면 균등 분할).
+- 매도: 신호 RSI(14)가 계좌별 기준(주계좌 80 초과, 퀀트투자용 70 이상)이면 매매 종목의 매도가능수량 전량을 지정가로 매도.
+- 매수: 신호 RSI(14) <= 30 이면 달러 예수금 x BUDGET_RATIO(전량=100%)를 지정가로 매수(종목이 여럿이면 균등 분할).
 - 지정가는 매수=매도1호가(체결 우선), 매도=매수1호가. 호가가 현재가와 2% 넘게 벌어지면 현재가를 씁니다.
 - 실행 시각은 미국 동부시간(서머타임 자동 반영) 기준이며, 허용 구간 밖이면 조용히 건너뜁니다.
 - 주계좌(1)는 절대 주문하지 않습니다. 결과는 카카오톡(나와의 채팅)으로 보냅니다.
@@ -22,13 +22,15 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import snapshots
-from accounts import ACCOUNTS, AUTO_ACCOUNT, check_account, record_trade, require_auto_accounts
+from accounts import (ACCOUNTS, AUTO_ACCOUNTS, RULES, check_account, is_buy, is_sell, record_trade,
+                      require_auto_accounts, rule_text)
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 
 KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
-BUY_MAX = 30.0       # RSI 이하면 매수
-SELL_MIN = 70.0      # RSI 이상이면 매도
+# 계좌별 매수·매도 기준은 accounts.py의 RULES에 있습니다. 아래 값은 퀀트투자용(계좌 2) 기준 참고값입니다.
+BUY_MAX = RULES["2"]["buy_max"]      # RSI 이하면 매수
+SELL_MIN = RULES["2"]["sell_min"]    # RSI 이상이면 매도
 BUDGET_RATIO = 1.00  # 달러 예수금 대비 1회 총 매수 예산(1.0 = 전량 매수)
 MAX_SPREAD = 0.02    # 호가가 현재가에서 이 비율 넘게 벗어나면 현재가 사용
 # 실행 허용 구간(미국 동부시간 ET): 개장(09:30) 30분 후 = 10:00, 마감(16:00) 30분 전 = 15:30
@@ -250,7 +252,7 @@ def run_sell(live, broker, key, symbols, signal, now, force, dry):
     lines = []
     for symbol in symbols:
         q, value = scan(live, symbol, signal, now, force)
-        if value < SELL_MIN:
+        if not is_sell(value, key):
             lines.append(f"{symbol} 유지 ({signal} RSI {value:.1f}, {symbol} ${q['price']:,.2f})")
             continue
         price = limit_price(q, "sell")
@@ -275,7 +277,7 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
     for symbol in symbols:
         q, value = scan(live, symbol, signal, now, force)
         view.append(f"{signal} {value:.1f}")
-        if value <= BUY_MAX:
+        if is_buy(value, key):
             picks.append((symbol, q, value))
     lines.append("RSI: " + ", ".join(view))
     if not picks:
@@ -355,7 +357,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="시간·장 상태 검사 생략(점검용)")
-    parser.add_argument("--accounts", default=AUTO_ACCOUNT, help="대상 계좌 번호(2=NHPLUG_ACCOUNT2만 허용)")
+    parser.add_argument("--accounts", default=",".join(AUTO_ACCOUNTS),
+                        help="대상 계좌 번호(1=주계좌, 2=퀀트투자용만 허용)")
     args = parser.parse_args()
 
     now = et_now()
@@ -384,7 +387,7 @@ def main():
         signal = signal or symbols[0]
         report = [title, f"기준: {TARGETS[args.action]} | RSI 신호 {signal} → 매매 {', '.join(symbols)}"]
         for key in keys:
-            report.append(f"■ {ACCOUNTS[key]['label']}")
+            report.append(f"■ {ACCOUNTS[key]['label']} ({rule_text(key)})")
             try:
                 runner = run_sell if args.action == "sell" else run_buy
                 report.extend(runner(live, live, key, symbols, signal, now, args.force_time, args.dry_run))
