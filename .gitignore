@@ -5,8 +5,13 @@ trade_history.jsonl
 logs/
 kakao_token.json
 
-계좌정보.txt
+怨꾩쥖?뺣낫.txt
 .web_secret
 asset_history.jsonl
 
 holdings_history.jsonl
+
+# 토큰·전략 상태·로그(비밀/PC별 데이터)
+.kakao_tokens.sqlite3
+*.sqlite3
+*.log
