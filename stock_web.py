@@ -807,6 +807,10 @@ def render_history(rows, acct):
 {content}</section></main></body></html>"""
 
 
+class SingleServer(HTTPServer):
+    allow_reuse_address = False   # Windows에서 같은 포트에 서버가 여러 개 뜨는 것을 막습니다(이미 실행 중이면 바로 종료)
+
+
 def handler_for(mode, brokers):
     class Dashboard(BaseHTTPRequestHandler):
         timeout = 5
@@ -1007,7 +1011,7 @@ def main():
         brokers[key] = Namuh(info["mode"])
         brokers[key].account_key = key
     try:
-        with HTTPServer(("127.0.0.1", args.port), handler_for(args.mode, brokers)) as server:
+        with SingleServer(("127.0.0.1", args.port), handler_for(args.mode, brokers)) as server:
             url = f"http://127.0.0.1:{server.server_port}{BALANCE_PATH}"
             print(url, flush=True)
             if args.open:

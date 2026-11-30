@@ -31,7 +31,13 @@ def post(url, *, data=None, token=None, form=False, headers=None, include_header
             result = json.load(response)
             return (result, response.headers) if include_headers else result
     except HTTPError as exc:
-        raise RuntimeError(f"API HTTP {exc.code}") from None
+        reason = ""
+        try:   # 서버가 알려 주는 오류 코드·설명(예: 유효하지 않은 AppKey)을 함께 보여줍니다. 비밀 값은 포함되지 않습니다.
+            body = json.load(exc)
+            reason = f" {body.get('error_code') or body.get('rsp_cd') or ''} {body.get('error_description') or body.get('rsp_msg') or ''}".rstrip()
+        except (ValueError, OSError, AttributeError):
+            pass
+        raise RuntimeError(f"API HTTP {exc.code}{reason}") from None
     except (URLError, OSError, ValueError) as exc:
         raise RuntimeError(f"API 연결 또는 응답 오류 ({type(exc).__name__})") from None
 

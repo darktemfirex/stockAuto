@@ -121,3 +121,13 @@ python trader.py buy --dry-run --force-time
 - **보유 종목 합계**: 통합·국내·미국 구역에 "보유 종목 전일 대비" 카드가 있습니다.
 - **총자산 전일 대비**: 전날 총자산을 알려 주는 API가 없어서 `asset_history.jsonl`에 총자산을 기록해 비교합니다. 화면을 열 때, 자동매매(`trader.py`)가 실행될 때, `python snapshots.py`를 실행할 때 기록하며, 기록이 쌓이기 시작한 다음 날부터 "총자산 전일 대비(기록 날짜)"가 표시됩니다. 입출금도 포함된 값입니다.
 
+## 웹 서버 자동 실행
+
+작업 스케줄러의 `stockAuto-WebServer` 작업이 **Windows에 로그인할 때(20초 뒤)** 웹 서버를 백그라운드로 실행합니다(실패하면 1분 간격으로 최대 3번 재시도). 서버가 이미 떠 있으면 두 번째 서버는 바로 종료되어 중복되지 않습니다. 로그인하기 전에는 실행되지 않으므로, PC를 재부팅했다면 로그인해야 휴대폰에서 접속됩니다.
+
+```powershell
+Start-ScheduledTask -TaskName stockAuto-WebServer      # 지금 시작
+Stop-ScheduledTask -TaskName stockAuto-WebServer       # 중지
+Unregister-ScheduledTask -TaskName stockAuto-WebServer -Confirm:$false   # 자동 실행 해제
+```
+
