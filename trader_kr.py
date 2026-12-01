@@ -1,13 +1,14 @@
-"""RSI(14) 자동 매수·매도 프로그램 (퀀트투자용 계좌 NHPLUG_ACCOUNT2만 적용).
+"""RSI(14) 국내주식 자동 매수 프로그램 (주계좌 NHPLUG_ACCOUNT1에만 적용, 매수 전용).
 
-  python trader.py sell            # 09:30 매도 감시·주문
-  python trader.py buy             # 15:20 매수 감시·주문
-  python trader.py sell --dry-run  # 주문 없이 판단 결과만 출력
+  python trader_kr.py buy             # 15:20 매수 감시·주문
+  python trader_kr.py buy --dry-run   # 주문 없이 판단 결과만 출력
 
 규칙
-- 매도: 감시 종목 중 보유 종목의 RSI(14) >= SELL_MIN 이면 매도 가능 수량 전량을 현재가 지정가로 매도.
-- 매수: 감시 종목 중 RSI(14) <= BUY_MAX 인 종목들에 예수금 x BUDGET_RATIO 를 균등 분할해 현재가 지정가로 매수.
-- 주계좌(1)는 절대 주문하지 않습니다. 결과는 카카오톡(나와의 채팅)으로 보냅니다.
+- 감시·매수 종목: watchlist_kr.json (KODEX 레버리지 122630, KODEX 반도체레버리지 494310).
+- 신호: 미국 QQQ의 일봉 RSI(14)(직전 미국장 마감 종가까지). 종목 자체 RSI는 보지 않습니다.
+- 매수: QQQ RSI(14) <= BUY_MAX(30) 이면 두 종목에 원화 예수금 x BUDGET_RATIO(30%)를 균등 분할해
+  한국 현재가 지정가로 매수합니다.
+- 매도 전략은 없습니다(중지). 결과는 카카오톡(나와의 채팅)으로 보냅니다.
 """
 import argparse
 import json
@@ -18,8 +19,11 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from accounts import ACCOUNTS, AUTO_ACCOUNT, check_account, record_trade, require_auto_accounts
-from stock_auto import LIVE, ROOT, Namuh, kakao, post
+from accounts import ACCOUNTS, check_account, record_trade, require_auto_accounts
+from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
+from trader import et_now, us_closes
+
+KR_ACCOUNTS = ("1",)   # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
 
 KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
@@ -28,7 +32,7 @@ SELL_MIN = 70.0      # RSI 이상이면 매도
 BUDGET_RATIO = 0.30  # 예수금 대비 1회 총 매수 예산
 WINDOWS = {"sell": ((9, 25), (11, 0)), "buy": ((15, 15), (15, 29))}  # 실행 허용 시간(KST)
 PAUSE = 0.3          # 호출 유량 제한(초당 5건) 대응
-WATCHLIST = ROOT / "watchlist.json"
+WATCHLIST = ROOT / "watchlist_kr.json"
 DB = ROOT / "orders.sqlite3"
 LOGS = ROOT / "logs"
 
@@ -60,13 +64,13 @@ def rsi(closes, period=RSI_PERIOD):
 # ---------- 시세·계좌 ----------
 def load_watchlist():
     if not WATCHLIST.is_file():
-        raise RuntimeError("watchlist.json이 없습니다.")
+        raise RuntimeError("watchlist_kr.json이 없습니다.")
     data = json.loads(WATCHLIST.read_text(encoding="utf-8-sig"))
     symbols = []
     for item in data.get("symbols", []):
         code = str(item).strip().upper()
         if len(code) != 6 or not code.isalnum():
-            raise RuntimeError(f"watchlist.json의 종목 코드가 올바르지 않습니다: {item}")
+            raise RuntimeError(f"watchlist_kr.json의 종목 코드가 올바르지 않습니다: {item}")
         if code not in symbols:
             symbols.append(code)
     return symbols
@@ -201,20 +205,26 @@ def run_sell(live, broker, key, symbols, today, dry):
     return lines
 
 
-def run_buy(live, broker, key, symbols, today, dry):
+def signal_rsi(live, signal):
+    """신호 종목(미국 QQQ)의 직전 마감까지 일봉 종가 RSI(14). 한국 15:20에는 미국장이 닫혀 있어 마지막 봉이 확정 종가입니다."""
+    tomorrow = (et_now() + timedelta(days=1)).strftime("%Y%m%d")
+    closes = us_closes(live, signal, tomorrow, tomorrow)
+    return rsi(closes)
+
+
+def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
     info = ACCOUNTS[key]
     account = check_account(post, LIVE, broker.auth(), key)
     deposit, _ = balance(broker, account)
     budget = int(deposit * BUDGET_RATIO)
-    lines, picks, rsi_view = [], [], []
+    lines, picks = [], []
+    value = signal_rsi(live, signal)   # 모든 종목이 같은 신호(QQQ RSI)를 씁니다
     for symbol in symbols:
-        closes, name = quote_closes(live, symbol, today)
-        value = rsi(closes)
-        rsi_view.append(f"{name} {value:.0f}")
+        closes, name = quote_closes(live, symbol, today)   # 한국 현재가와 휴장 여부 확인
         if value <= BUY_MAX:
             picks.append((symbol, name, value, closes[-1]))
     lines.append(f"예수금 {deposit:,}원 → 예산 {budget:,}원({int(BUDGET_RATIO * 100)}%)")
-    lines.append("RSI: " + ", ".join(rsi_view) if rsi_view else "감시 종목 없음")
+    lines.append(f"RSI 신호: {signal} {value:.1f} (매수 기준 ≤ {BUY_MAX:.0f})")
     if not picks:
         lines.append("매수 신호 없음")
         return lines
@@ -258,11 +268,11 @@ def notify(text, dry, send_kakao):
         log.write(f"--- {datetime.now(KST):%H:%M:%S}\n{text}\n")
     if dry and not send_kakao:
         return
-    token = os.environ.get("KAKAO_ACCESS_TOKEN", "").strip()
-    if not token:
-        print("KAKAO_ACCESS_TOKEN이 없어 카카오톡 알림을 보내지 못했습니다.", flush=True)
-        return
     try:
+        token = kakao_token()
+        if not token:
+            print("카카오 토큰이 없어 알림을 보내지 못했습니다. python kakao_auth.py를 실행하세요.", flush=True)
+            return
         for part in chunks(text):
             kakao(part, token)
             time.sleep(0.3)
@@ -271,20 +281,19 @@ def notify(text, dry, send_kakao):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="RSI(14) 자동 매수·매도")
-    parser.add_argument("action", choices=("sell", "buy"))
+    parser = argparse.ArgumentParser(description="RSI(14) 국내주식 자동 매수")
+    parser.add_argument("action", choices=("buy",))
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="실행 허용 시간 검사 생략")
-    parser.add_argument("--accounts", default=AUTO_ACCOUNT, help="대상 계좌 번호(2=NHPLUG_ACCOUNT2만 허용)")
+    parser.add_argument("--accounts", default=",".join(KR_ACCOUNTS), help="대상 계좌 번호(1=주계좌만 허용)")
     args = parser.parse_args()
 
     now = datetime.now(KST)
     today = now.strftime("%Y%m%d")
-    title = f"[자동매매 {'매도' if args.action == 'sell' else '매수'} {now:%m/%d %H:%M}" \
-            f"{' DRY-RUN' if args.dry_run else ''}]"
+    title = f"[국내 자동매수 {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}]"
     keys = [k.strip() for k in args.accounts.split(",") if k.strip()]
-    problem = require_auto_accounts(keys, (AUTO_ACCOUNT,))
+    problem = require_auto_accounts(keys, KR_ACCOUNTS)
     if problem:
         sys.exit(problem)
 
@@ -297,7 +306,7 @@ def main():
     try:
         symbols = load_watchlist()
         if not symbols:
-            notify(f"{title}\nwatchlist.json에 감시 종목이 없습니다.", args.dry_run, args.kakao)
+            notify(f"{title}\nwatchlist_kr.json에 감시 종목이 없습니다.", args.dry_run, args.kakao)
             return
         live = Namuh("live")
         report = [title, f"감시 종목 {len(symbols)}개"]
@@ -306,8 +315,7 @@ def main():
             broker = live if info["mode"] == "live" else Namuh("mock")
             report.append(f"■ {info['label']}")
             try:
-                runner = run_sell if args.action == "sell" else run_buy
-                report.extend(runner(live, broker, key, symbols, today, args.dry_run))
+                report.extend(run_buy(live, broker, key, symbols, today, args.dry_run))
             except MarketClosed as exc:
                 report.append(str(exc))
                 break

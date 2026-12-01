@@ -31,6 +31,7 @@ RSI_PERIOD = 14
 # 계좌별 매수·매도 기준은 accounts.py의 RULES에 있습니다. 아래 값은 퀀트투자용(계좌 2) 기준 참고값입니다.
 BUY_MAX = RULES["2"]["buy_max"]      # RSI 이하면 매수
 SELL_MIN = RULES["2"]["sell_min"]    # RSI 이상이면 매도
+SELL_ENABLED = False  # 자동 매도 전략 중지(보류). True로 바꾸면 매도 규칙이 다시 동작합니다.
 BUDGET_RATIO = 1.00  # 달러 예수금 대비 1회 총 매수 예산(1.0 = 전량 매수)
 MAX_SPREAD = 0.02    # 호가가 현재가에서 이 비율 넘게 벗어나면 현재가 사용
 # 실행 허용 구간(미국 동부시간 ET): 개장(09:30) 30분 후 = 10:00, 마감(16:00) 30분 전 = 15:30
@@ -369,6 +370,12 @@ def main():
     problem = require_auto_accounts(keys)
     if problem:
         sys.exit(problem)
+
+    if args.action == "sell" and not SELL_ENABLED:
+        # 매도 전략을 중지한 상태입니다. 주문도 알림도 없이 기록만 남깁니다.
+        write_log(f"{title} 자동 매도 전략 중지(SELL_ENABLED=False) - 건너뜀")
+        print("자동 매도 전략이 중지되어 있어 건너뜀")
+        return
 
     start, end = WINDOWS[args.action]
     in_window = now.weekday() < 5 and start <= (now.hour, now.minute) <= end
