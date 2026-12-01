@@ -133,6 +133,17 @@ python trader.py buy --dry-run --force-time
 - **보유 종목 합계**: 통합·국내·미국 구역에 "보유 종목 전일 대비" 카드가 있습니다.
 - **총자산 전일 대비**: 전날 총자산을 알려 주는 API가 없어서 `asset_history.jsonl`에 총자산을 기록해 비교합니다. 화면을 열 때, 자동매매(`trader.py`)가 실행될 때, `python snapshots.py`를 실행할 때 기록하며, 기록이 쌓이기 시작한 다음 날부터 "총자산 전일 대비(기록 날짜)"가 표시됩니다. 입출금도 포함된 값입니다.
 
+## Tailscale 앱 없이 접속 (인터넷 공개 + 비밀번호 로그인)
+
+폰에 Tailscale 앱을 깔지 않고 접속하려면 `:10000` 주소를 인터넷에 공개(Funnel)하고 **비밀번호 로그인**을 씁니다. 실계좌 정보가 보이는 화면이므로 비밀번호가 설정되기 전에는 공개하지 마세요.
+
+1. `powershell -ExecutionPolicy Bypass -File .\set_web_password.ps1` — 비밀번호(4자 이상, 4자리 숫자 가능)를 `.env`의 `STOCKAUTO_WEB_PASSWORD`에 저장합니다. 4자 미만이면 비밀번호 기능이 꺼진 것으로 취급합니다. 12자 미만은 추측당하기 쉬워서 5회 실패마다 1시간부터(반복 시 2배, 최대 24시간) 로그인이 잠깁니다.
+2. 웹 서버 재시작: `Stop-ScheduledTask -TaskName stockAuto-Web; Start-ScheduledTask -TaskName stockAuto-Web`
+3. 공개: `tailscale funnel --bg --https=10000 http://127.0.0.1:18765` (되돌리기: `tailscale funnel --https=10000 off` 후 `tailscale serve --bg --https=10000 http://127.0.0.1:18765`)
+4. 어느 기기에서나 `https://내PC이름.내tailnet.ts.net:10000/stockauto/balance`를 열고 비밀번호로 로그인합니다.
+
+혼합 모드로 동작합니다: Tailscale로 들어온 허용 이메일은 비밀번호 없이, 그 외 접속은 비밀번호 로그인을 거칩니다. 로그인은 연속 5회 실패하면 잠기고(12자 이상 5분부터 최대 1시간, 12자 미만 1시간부터 최대 24시간), 세션 쿠키는 HttpOnly·Secure·SameSite=Strict이며 30일 유지됩니다. `STOCKAUTO_ALLOWED_HOSTS`에 없는 Host는 403입니다.
+
 ## 웹 서버 자동 실행
 
 작업 스케줄러의 `stockAuto-WebServer` 작업이 **Windows에 로그인할 때(20초 뒤)** 웹 서버를 백그라운드로 실행합니다(실패하면 1분 간격으로 최대 3번 재시도). 서버가 이미 떠 있으면 두 번째 서버는 바로 종료되어 중복되지 않습니다. 로그인하기 전에는 실행되지 않으므로, PC를 재부팅했다면 로그인해야 휴대폰에서 접속됩니다.

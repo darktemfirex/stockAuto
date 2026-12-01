@@ -868,6 +868,11 @@ def handler_for(mode, brokers):
             if target.path != LOGIN_PATH or not webauth.password_mode():
                 self.send_error(404)
                 return
+            if webauth.identity_enabled():   # 혼합 모드: 이미 허용된 Tailscale 기기는 로그인이 필요 없습니다
+                who, _ = webauth.check_identity(self.headers, self.client_address[0])
+                if who:
+                    self.send_error(404)
+                    return
             length = int(self.headers.get("Content-Length") or 0)
             if length > 2048:
                 self.send_error(413)
@@ -913,14 +918,15 @@ def handler_for(mode, brokers):
             cookies = self.cookies()
             VIEW.update(theme=cookies.get(THEME_COOKIE) if cookies.get(THEME_COOKIE) in THEMES else "dark",
                         path=target.path, query=parse_qsl(target.query, keep_blank_values=True))
-            if webauth.identity_enabled():
-                who, denied = webauth.check_identity(self.headers, self.client_address[0])
-                if not who:
-                    self.respond(403, render_denied(denied))
-                    return
-                if target.path in (LOGIN_PATH, LOGOUT_PATH):   # 이메일 모드에는 로그인 화면이 없습니다
+            who, denied = (webauth.check_identity(self.headers, self.client_address[0])
+                           if webauth.identity_enabled() else (None, None))
+            if who:
+                if target.path in (LOGIN_PATH, LOGOUT_PATH):   # 허용된 기기에는 로그인 화면이 없습니다
                     self.redirect(BALANCE_PATH)
                     return
+            elif webauth.identity_enabled() and not webauth.password_mode():
+                self.respond(403, render_denied(denied))   # 이메일 모드만 켜져 있으면 비밀번호 경로가 없습니다
+                return
             else:
                 signed_in = not webauth.enabled() or webauth.valid_token(cookies.get(webauth.COOKIE, ""))
                 if target.path == LOGOUT_PATH:

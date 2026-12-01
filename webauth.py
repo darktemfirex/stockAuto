@@ -3,7 +3,10 @@
 1) 이메일 모드(권장): .env의 STOCKAUTO_ALLOWED_EMAILS에 허용할 계정 이메일을 적으면, Tailscale을 통해 들어온
    요청의 로그인 계정(구글 계정)을 `tailscale whois`로 확인해 허용된 이메일만 통과시킵니다. 비밀번호는 쓰지 않습니다.
    이 PC에서 직접(127.0.0.1) 여는 것은 그대로 허용합니다.
-2) 비밀번호 모드: 이메일 모드가 꺼져 있고 STOCKAUTO_WEB_PASSWORD가 있으면 비밀번호 로그인을 요구합니다.
+2) 비밀번호 모드: STOCKAUTO_WEB_PASSWORD(4자 이상)가 있으면 비밀번호 로그인을 요구합니다.
+   12자 미만(예: 4자리 숫자)이면 5회 실패마다 1시간부터 최대 24시간까지 잠가 무차별 대입을 늦춥니다.
+   이메일 모드와 함께 켜면 혼합 모드: Tailscale로 들어온 허용 계정은 비밀번호 없이, 그 외(Tailscale 앱 없이
+   Funnel 공개 주소로 들어온 접속)는 비밀번호 로그인을 거칩니다.
 둘 다 없으면 이 PC에서만 열리는 기본 상태입니다.
 """
 import hashlib
@@ -22,9 +25,14 @@ SECRET_FILE = ROOT / ".web_secret"
 COOKIE = "stockauto_session"
 SESSION_SECONDS = 30 * 24 * 3600
 MAX_FAILURES = 5
-LOCK_SECONDS = 300
+STRONG_LENGTH = 12   # 이 길이 이상이면 일반 잠금, 미만(예: 4자리 숫자)이면 훨씬 긴 잠금을 씁니다
+LOCK_STRONG = (300, 3600)       # 잠금 시작 5분, 반복할수록 2배, 최대 1시간
+LOCK_WEAK = (3600, 24 * 3600)   # 잠금 시작 1시간, 반복할수록 2배, 최대 24시간
 
-_failures = {"count": 0, "until": 0.0}
+_failures = {"count": 0, "until": 0.0, "level": 0}
+
+
+MIN_PASSWORD = 4   # 최소 4자(예: 4자리 숫자). 짧을수록 무차별 대입에 약하니 잠금 시간을 길게 둡니다
 
 
 def password():
@@ -32,7 +40,7 @@ def password():
 
 
 def enabled():
-    return bool(password())
+    return len(password()) >= MIN_PASSWORD
 
 
 def _key():
@@ -72,12 +80,14 @@ def check_password(attempt):
     given = hashlib.sha256(attempt.encode("utf-8")).digest()
     expected = hashlib.sha256(password().encode("utf-8")).digest()
     if hmac.compare_digest(given, expected):
-        _failures["count"] = 0
+        _failures.update(count=0, level=0)
         return True
     time.sleep(0.6)
     _failures["count"] += 1
     if _failures["count"] >= MAX_FAILURES:
-        _failures.update(count=0, until=time.time() + LOCK_SECONDS)
+        base, cap = LOCK_STRONG if len(password()) >= STRONG_LENGTH else LOCK_WEAK
+        seconds = min(base * 2 ** _failures["level"], cap)
+        _failures.update(count=0, until=time.time() + seconds, level=_failures["level"] + 1)
     return False
 
 
@@ -96,7 +106,9 @@ def identity_enabled():
 
 
 def password_mode():
-    return enabled() and not identity_enabled()
+    """비밀번호 로그인을 쓸 수 있는 상태. 이메일 모드와 함께 켜져 있으면(혼합) Tailscale 기기는 이메일로 통과하고,
+    그 외(Tailscale 없이 인터넷으로 들어온 접속)는 비밀번호 로그인을 거칩니다."""
+    return enabled()
 
 
 def _tailscale_cli():
