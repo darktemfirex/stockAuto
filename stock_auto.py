@@ -105,7 +105,15 @@ class Namuh:
         return self.token
 
     def call(self, path, fields):
-        return post(self.base + path, token=self.auth(), data={"Input_0": fields})
+        try:
+            return post(self.base + path, token=self.auth(), data={"Input_0": fields})
+        except RuntimeError as exc:
+            # 다른 프로세스(자동매매 작업 등)가 새 토큰을 발급하면 이 프로세스가 들고 있던 토큰이 무효가 됩니다
+            # (IGW40043 유효하지 않은 token). 저장된 토큰을 버리고 새로 받아 한 번만 다시 시도합니다.
+            if "IGW40043" not in str(exc):
+                raise
+            self.expires = 0
+            return post(self.base + path, token=self.auth(), data={"Input_0": fields})
 
     def price(self, symbol):
         result = self.call("/krstock/quote/v1/currentPrice", {"iem_cd": symbol, "market_cd": "KRX"})
