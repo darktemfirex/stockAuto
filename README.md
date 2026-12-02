@@ -146,7 +146,7 @@ python trader.py buy --dry-run --force-time
 3. 공개: `tailscale funnel --bg --https=10000 http://127.0.0.1:18765` (되돌리기: `tailscale funnel --https=10000 off` 후 `tailscale serve --bg --https=10000 http://127.0.0.1:18765`)
 4. 어느 기기에서나 `https://내PC이름.내tailnet.ts.net:10000/stockauto/balance`를 열고 비밀번호로 로그인합니다.
 
-혼합 모드로 동작합니다: Tailscale로 들어온 허용 이메일은 비밀번호 없이, 그 외 접속은 비밀번호 로그인을 거칩니다. 로그인은 연속 5회 실패하면 잠기고(12자 이상 5분부터 최대 1시간, 12자 미만 1시간부터 최대 24시간), 세션 쿠키는 HttpOnly·Secure·SameSite=Strict이며 1년 유지됩니다(홈 화면에 설치한 앱과 브라우저는 쿠키가 따로라 각각 한 번씩 로그인합니다). `STOCKAUTO_ALLOWED_HOSTS`에 없는 Host는 403입니다.
+혼합 모드로 동작합니다: Tailscale로 들어온 허용 이메일은 비밀번호 없이, 그 외 접속은 비밀번호 로그인을 거칩니다. 로그인은 연속 5회 실패하면 잠기고(12자 이상 5분부터 최대 1시간, 12자 미만 1시간부터 최대 24시간), 세션 쿠키는 HttpOnly·Secure·SameSite=Lax이며 1년 유지됩니다(Strict로 두면 다른 사이트의 링크로 들어올 때 쿠키가 빠져 매번 로그인을 묻습니다)(홈 화면에 설치한 앱과 브라우저는 쿠키가 따로라 각각 한 번씩 로그인합니다). `STOCKAUTO_ALLOWED_HOSTS`에 없는 Host는 403입니다.
 
 ## 웹 서버 자동 실행
 

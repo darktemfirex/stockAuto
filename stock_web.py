@@ -852,7 +852,9 @@ def handler_for(mode, brokers):
             self.send_response(302)
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
-            flags = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if self.secure() else "")
+            # Lax: 다른 사이트(AX Works 모음 페이지, 메신저 링크 등)에서 눌러 들어올 때도 로그인 쿠키가 전달됩니다.
+            # Strict면 그런 이동에서는 쿠키가 빠져 매번 비밀번호를 다시 묻게 됩니다. 이 앱은 조회 전용이라 Lax로도 안전합니다.
+            flags = "Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self.secure() else "")
             if session:
                 self.send_header("Set-Cookie", f"{webauth.COOKIE}={session}; Max-Age={webauth.SESSION_SECONDS}; {flags}")
             if clear_session:
