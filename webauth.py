@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SECRET_FILE = ROOT / ".web_secret"
 COOKIE = "stockauto_session"
-SESSION_SECONDS = 30 * 24 * 3600
+SESSION_SECONDS = 365 * 24 * 3600   # 한 번 로그인하면 1년간 다시 묻지 않습니다(쿠키가 지워지거나 비밀번호를 바꾸면 다시 입력)
 MAX_FAILURES = 5
 STRONG_LENGTH = 12   # 이 길이 이상이면 일반 잠금, 미만(예: 4자리 숫자)이면 훨씬 긴 잠금을 씁니다
 LOCK_STRONG = (300, 3600)       # 잠금 시작 5분, 반복할수록 2배, 최대 1시간
