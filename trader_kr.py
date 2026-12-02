@@ -7,7 +7,7 @@
 규칙
 - 감시·매수 종목: watchlist_kr.json (KODEX 레버리지 122630, KODEX 반도체레버리지 494310).
 - 신호: 미국 QQQ의 일봉 RSI(14)(직전 미국장 마감 종가까지). 종목 자체 RSI는 보지 않습니다.
-- 매수: QQQ RSI(14) <= BUY_MAX(30) 이면 두 종목에 원화 예수금 x BUDGET_RATIO(30%)를 균등 분할해
+- 매수: QQQ RSI(14) <= BUY_MAX(30) 이면 두 종목에 원화 예수금 x BUDGET_RATIO(100%, 전량)를 균등 분할해
   한국 현재가 지정가로 매수합니다.
 - 매도: 미국 쪽 판단(trader.py sell)에서 "QQQ RSI 80 돌파 → 첫 70 이하 하락"이 확인되면 sell_state.json에 국내 매도
   대기가 표시됩니다. 대기가 있으면 다음 한국장에서 두 계좌의 국내 보유 종목 전체를 현재가 지정가로 전량 매도하고
@@ -33,7 +33,7 @@ KR_SELL_ACCOUNTS = ("1", "2")  # 국내 자동 매도 대상: 두 계좌
 KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
 BUY_MAX = 30.0       # RSI 이하면 매수
-BUDGET_RATIO = 0.30  # 예수금 대비 1회 총 매수 예산
+BUDGET_RATIO = 1.00  # 예수금 대비 1회 총 매수 예산(1.0 = 원화 예수금 전량)
 WINDOWS = {"buy": ((15, 15), (15, 29)), "sell": ((9, 25), (15, 15))}  # 실행 허용 시간(KST)
 PAUSE = 0.3          # 호출 유량 제한(초당 5건) 대응
 WATCHLIST = ROOT / "watchlist_kr.json"
