@@ -684,7 +684,12 @@ def render_rules(status=None, status_error=None):
     except (OSError, ValueError, RuntimeError):
         signal, symbols = None, []
     signal = signal or (symbols[0] if symbols else "—")
-    trade = ", ".join(symbols) or "—"
+    try:
+        _w = trader.load_weights(symbols) if symbols else {}
+        _total = sum(_w.values()) or 1
+        trade = " · ".join(f"{s} {_w[s] / _total * 100:.0f}%" for s in symbols) or "—"
+    except (OSError, ValueError, RuntimeError):
+        trade = ", ".join(symbols) or "—"
     buy_max, sell_min, sell_trigger = RULES["2"]["buy_max"], trader.SELL_ARM, trader.SELL_TRIGGER
     ratio = f"{trader.BUDGET_RATIO * 100:.0f}%"
     sw, ew = trader.WINDOWS["sell"], trader.WINDOWS["buy"]

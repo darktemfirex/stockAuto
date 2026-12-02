@@ -108,6 +108,21 @@ def load_watchlist():
     return signal, symbols
 
 
+def load_weights(symbols, path=WATCHLIST):
+    """종목별 매수 비중(상대값). watchlist의 "weights"에 적고, 없는 종목은 1로 봅니다. 예: QQQ 4 : QLD 4 : TQQQ 2 = 40·40·20%."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    raw = {str(k).strip().upper(): v for k, v in (data.get("weights") or {}).items()}
+    weights = {}
+    for symbol in symbols:
+        try:
+            weights[symbol] = float(raw.get(symbol, 1))
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{path.name}의 weights 값이 숫자가 아닙니다: {symbol}") from None
+        if weights[symbol] <= 0:
+            raise RuntimeError(f"{path.name}의 weights는 0보다 커야 합니다: {symbol}")
+    return weights
+
+
 def number(value):
     try:
         return float(value)
@@ -368,8 +383,11 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
     if not picks:
         lines.append("매수 신호 없음")
         return lines
-    per = budget / len(picks)
+    weights = load_weights(symbols)
+    total = sum(weights[s] for s, _, _ in picks)
     for symbol, q, value in picks:
+        per = budget * weights[symbol] / total   # 비중대로 나눈 이 종목의 예산
+        lines.append(f"{symbol} 비중 {weights[symbol] / total * 100:.0f}% → 예산 ${per:,.2f}")
         price = limit_price(q, "buy")
         qty = int(per // price)
         if qty >= 1:

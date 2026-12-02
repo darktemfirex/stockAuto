@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 
 from accounts import ACCOUNTS, check_account, record_trade, require_auto_accounts
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
-from trader import et_now, load_state, save_state, us_closes
+from trader import et_now, load_state, load_weights, save_state, us_closes
 
 KR_ACCOUNTS = ("1",)           # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
 KR_SELL_ACCOUNTS = ("1", "2")  # 국내 자동 매도 대상: 두 계좌
@@ -227,8 +227,11 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
     if not picks:
         lines.append("매수 신호 없음")
         return lines
-    per = budget // len(picks)
+    weights = load_weights([s for s, _, _, _ in picks], WATCHLIST)
+    total = sum(weights.values())
     for symbol, name, value, price in picks:
+        per = int(budget * weights[symbol] / total)   # 비중대로 나눈 이 종목의 예산
+        lines.append(f"{name} 비중 {weights[symbol] / total * 100:.0f}% → 예산 {per:,}원")
         qty = per // price
         if qty >= 1:
             qty = min(qty, buyable(broker, account, symbol, price))
