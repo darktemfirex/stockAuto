@@ -15,6 +15,25 @@ import backtest as bt
 from backtest import FX, fetch, rsi_series, simulate
 
 
+def fetch_long(symbol, end, start, warmup_days=260):
+    """backtest.fetch는 한 번에 최대 400봉이라, 더 오래된 봉을 이어서 받아 start 전 warmup 기간까지 채웁니다."""
+    need = (datetime.strptime(start, "%Y%m%d") - timedelta(days=warmup_days)).strftime("%Y%m%d")
+    rows = {}
+    cursor = end
+    for _ in range(6):
+        batch = [r for r in fetch(symbol, cursor) if r[0] <= cursor]
+        if not batch:
+            break
+        before = len(rows)
+        for r in batch:
+            rows[r[0]] = r
+        oldest = min(r[0] for r in batch)
+        if oldest <= need or len(rows) == before:
+            break
+        cursor = (datetime.strptime(oldest, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+    return [rows[d] for d in sorted(rows)]
+
+
 def ema(values, n):
     k, out, prev = 2 / (n + 1), [], None
     for v in values:
@@ -66,6 +85,14 @@ def run(rows, macd, start, capital, fee, mode, rule, level=0.0):
                             armed = True
                         elif armed:
                             side = "sell"
+                elif rule == "R":   # 현재 운용 규칙: m은 RSI
+                    if not held and m <= level:
+                        side = "buy"
+                    elif held:
+                        if m >= 80:
+                            armed = True
+                        elif armed and m <= 70:
+                            side = "sell"
                 else:   # B: 0선 교차
                     if prev_m is not None:
                         if not held and prev_m <= 0 < m:
@@ -94,11 +121,12 @@ def main():
     parser.add_argument("--capital", type=int, default=10_000_000)
     parser.add_argument("--fee", type=float, default=0.0025)
     parser.add_argument("--trades", action="store_true")
+    parser.add_argument("--sensitivity", action="store_true", help="MACD 규칙A 매수 기준값별 결과(종가 체결)도 출력")
     parser.add_argument("--level", type=float, default=0.0, help="규칙A 매수 기준: MACD선이 이 값 이하일 때만 매수(기본 0)")
     args = parser.parse_args()
 
-    rows = [r for r in fetch(args.symbol, args.end) if r[0] <= args.end]
-    sig = [r for r in fetch(args.signal, args.end) if r[0] <= args.end]
+    rows = fetch_long(args.symbol, args.end, args.start)
+    sig = fetch_long(args.signal, args.end, args.start)
     sig_macd = dict(zip((d for d, _, _ in sig), macd_line([c for _, _, c in sig])))
     sig_rsi = dict(zip((d for d, _, _ in sig), rsi_series([c for _, _, c in sig])))
     macd = [sig_macd.get(d, 0.0) for d, _, _ in rows]
@@ -114,6 +142,11 @@ def main():
     hold_qty = int(capital // rows[first][2])
     hold = capital - hold_qty * rows[first][2] + hold_qty * rows[-1][2]
     print(f"[참고] 첫날 종가 전량 매수 후 보유(수수료 제외): {(hold / capital - 1) * 100:+.2f}%")
+    if args.sensitivity:
+        print("\n=== MACD 규칙A 매수 기준값별 (종가 체결 · 수수료 반영) ===")
+        for lv in (0, -2, -5, -8, -10, -12, -15):
+            r = run(rows, macd, args.start, capital, args.fee, "close", "A", float(lv))
+            print(f"  ≤ {lv:>3}: 수익률 {r['ret'] * 100:+7.2f}% | 최대낙폭 {r['mdd'] * 100:6.2f}% | 거래 {len(r['trades'])}회 | 보유 {r['shares']}주")
     for label, mode, fee in (("종가 체결 · 수수료 반영", "close", args.fee), ("다음날 시가 · 수수료 반영", "next-open", args.fee)):
         print(f"\n=== {label} ===")
         for name, rule in ((f"MACD 규칙A(MACD ≤ {args.level:g} 매수 → 0 돌파 후 0 이하 매도)", "A"), ("MACD 규칙B(0선 상향 매수/하향 매도)", "B")):
@@ -123,6 +156,13 @@ def main():
             if args.trades:
                 for day, side, qty, price, m in r["trades"]:
                     print(f"   {day} {side} {qty}주 @ ${price:,.2f} (MACD {m:+.2f})")
+        rsi_in = [v if v is not None else 50.0 for v in rsis]
+        r = run(rows, rsi_in, args.start, capital, fee, mode, "R", 30.0)
+        print(f"[RSI 현재 운용(≤30 매수, 80 돌파 후 70 이하 매도)] 최종 {r['final'] * FX:,.0f}원 | 수익률 {r['ret'] * 100:+.2f}% | "
+              f"최대낙폭 {r['mdd'] * 100:.2f}% | 거래 {len(r['trades'])}회 | 보유 {r['shares']}주")
+        if args.trades:
+            for day, side, qty, price, m in r["trades"]:
+                print(f"   {day} {side} {qty}주 @ ${price:,.2f} (RSI {m:.1f})")
         for sell_at in (80.0, 70.0):
             bt.SELL_MIN = sell_at   # backtest.simulate가 읽는 RSI 매도 기준
             r = simulate(rows, rsis, args.start, capital, False, fee, mode)
