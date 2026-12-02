@@ -30,8 +30,10 @@ KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
 # 계좌별 매수·매도 기준은 accounts.py의 RULES에 있습니다. 아래 값은 퀀트투자용(계좌 2) 기준 참고값입니다.
 BUY_MAX = RULES["2"]["buy_max"]      # RSI 이하면 매수
-SELL_MIN = RULES["2"]["sell_min"]    # RSI 이상이면 매도
-SELL_ENABLED = False  # 자동 매도 전략 중지(보류). True로 바꾸면 매도 규칙이 다시 동작합니다.
+SELL_ENABLED = True   # False로 바꾸면 자동 매도가 전부 멈춥니다
+SELL_ARM = 80.0       # 신호 RSI가 이 값 이상이 되면 '고점 도달'로 기록
+SELL_TRIGGER = 70.0   # 고점 도달 뒤 신호 RSI가 이 값 이하로 처음 내려오면 보유 종목 전량 매도
+STATE = ROOT / "sell_state.json"   # 고점 기록과 국내 매도 대기 상태(두 계좌 공통, 신호가 같으므로)
 BUDGET_RATIO = 1.00  # 달러 예수금 대비 1회 총 매수 예산(1.0 = 전량 매수)
 MAX_SPREAD = 0.02    # 호가가 현재가에서 이 비율 넘게 벗어나면 현재가 사용
 # 실행 허용 구간(미국 동부시간 ET): 개장(09:30) 30분 후 = 10:00, 마감(16:00) 30분 전 = 15:30
@@ -247,25 +249,107 @@ def scan(live, symbol, signal, now, force):
     return q, rsi(closes)
 
 
-def run_sell(live, broker, key, symbols, signal, now, force, dry):
+def load_state():
+    try:
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    return {"armed": bool(data.get("armed")), "peak": data.get("peak"), "since": data.get("since"),
+            "kr_pending": bool(data.get("kr_pending")), "kr_since": data.get("kr_since")}
+
+
+def save_state(state):
+    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def closed_rsi(live, signal, now, force):
+    """신호 종목의 직전 마감까지 일봉 종가 RSI(14). 오늘 진행 중인 봉은 쓰지 않아 장중에 값이 흔들리지 않습니다."""
+    q = us_quote(live, signal)
+    reason = market_problem(q, now, force)
+    if reason:
+        raise MarketClosed(f"{signal}: {reason}")
+    today = now.strftime("%Y%m%d")
+    return rsi(us_closes(live, signal, today, today))
+
+
+def us_held(broker, account):
+    """계좌의 미국 보유 종목 코드 목록."""
+    result = api(broker, "/gbstock/inquiry/v1/balance", {
+        "act_no": account, "qut_iqr_dit_cd": "1", "fc_sec_trd_nat_cd": "200", "cur_cd": "KRW", "xns_dit_cd": "0"})
+    rows = result.get("Output_1")
+    if not isinstance(rows, list):
+        raise RuntimeError(f"미국 보유 종목 조회 실패 ({result.get('rsp_cd')} {result.get('rsp_msg')})")
+    return [str(r.get("iem_cd")) for r in rows if r.get("iem_cd") and number(r.get("cns_bse_bnc_qty")) > 0]
+
+
+def run_sell(live, broker, key, value, signal, now, force, dry):
+    """계좌의 미국 보유 종목 전체를 매수1호가 지정가로 전량 매도합니다."""
     account = check_account(post, LIVE, broker.auth(), key)
     day = now.strftime("%Y%m%d")
+    held = us_held(broker, account)
+    if not held:
+        return ["미국 보유 종목 없음"]
     lines = []
-    for symbol in symbols:
-        q, value = scan(live, symbol, signal, now, force)
-        if not is_sell(value, key):
-            lines.append(f"{symbol} 유지 ({signal} RSI {value:.1f}, {symbol} ${q['price']:,.2f})")
-            continue
+    for symbol in held:
+        q = us_quote(live, symbol)
+        reason = market_problem(q, now, force)
+        if reason:
+            raise MarketClosed(f"{symbol}: {reason}")
         price = limit_price(q, "sell")
         qty = int(number(us_amount(broker, account, symbol, "3", price).get("sll_pbl_qty")))
         if qty < 1:
-            lines.append(f"{symbol} 매도 신호({signal} RSI {value:.1f}), 매도가능수량 0")
+            lines.append(f"{symbol} 매도가능수량 0")
             continue
         detail = f"[live-us] {symbol} 매도 {qty}주 @ ${price:,.2f}"
         status = place(broker, account, "sell", symbol, qty, price,
                        f"auto-{day}-{key}-sell-{symbol}", detail, dry)
         log_trade(key, "sell", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매도 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
+    return lines
+
+
+def sell_cycle(live, keys, signal, now, force, dry):
+    """80 돌파 → 첫 70 이하 하락 시 전량 매도. 고점 기록은 STATE 파일에 저장합니다."""
+    value = closed_rsi(live, signal, now, force)
+    state = load_state()
+    lines = [f"RSI 신호: {signal} {value:.1f} (≥{SELL_ARM:.0f} 고점 기록 → 이후 ≤{SELL_TRIGGER:.0f} 첫 하락 시 전량 매도)"]
+    if not state["armed"]:
+        if value >= SELL_ARM:
+            state.update(armed=True, peak=round(value, 1), since=now.strftime("%Y-%m-%d"))
+            if not dry:
+                save_state(state)
+            lines.append(f"{SELL_ARM:.0f} 돌파 → 고점 기록. 이후 {SELL_TRIGGER:.0f} 이하로 처음 내려오면 보유 전량 매도합니다.")
+        else:
+            lines.append(f"고점({SELL_ARM:.0f} 돌파) 기록 없음 → 매도 대기 없음")
+        return lines
+    peak = round(max(float(state.get("peak") or 0), value), 1)
+    state["peak"] = peak
+    if value > SELL_TRIGGER:
+        if not dry:
+            save_state(state)
+        lines.append(f"고점 기록 중(최고 {peak}, {state.get('since')}부터) · RSI가 {SELL_TRIGGER:.0f} 위라 매도하지 않습니다.")
+        return lines
+    lines.append(f"고점 기록({state.get('since')}, 최고 {peak}) 후 RSI {value:.1f} ≤ {SELL_TRIGGER:.0f} → 보유 전량 매도")
+    ok = True
+    for key in keys:
+        lines.append(f"■ {ACCOUNTS[key]['label']}")
+        try:
+            lines.extend(run_sell(live, live, key, value, signal, now, force, dry))
+        except MarketClosed as exc:
+            ok = False
+            lines.append(str(exc))
+        except RuntimeError as exc:
+            ok = False
+            lines.append(f"오류: {exc}")
+    if ok:
+        lines.append("국내 보유분은 다음 한국 개장 후(09:30)에 매도합니다.")
+        if not dry:
+            state.update(armed=False, kr_pending=True, kr_since=now.strftime("%Y-%m-%d"))
+            save_state(state)
+    else:
+        lines.append("일부 실패 → 고점 기록을 유지하고 다음 실행에서 다시 시도합니다.")
+        if not dry:
+            save_state(state)
     return lines
 
 
@@ -354,13 +438,25 @@ def snapshot_assets():
 def main():
     atexit.register(snapshot_assets)
     parser = argparse.ArgumentParser(description="RSI(14) 미국주식 자동 매수·매도")
-    parser.add_argument("action", choices=("sell", "buy"))
+    parser.add_argument("action", choices=("sell", "buy", "arm", "disarm", "status"),
+                        help="arm/disarm/status: 고점 기록 수동 설정·해제·확인")
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="시간·장 상태 검사 생략(점검용)")
     parser.add_argument("--accounts", default=",".join(AUTO_ACCOUNTS),
                         help="대상 계좌 번호(1=주계좌, 2=퀀트투자용만 허용)")
     args = parser.parse_args()
+
+    if args.action in ("arm", "disarm", "status"):
+        state = load_state()
+        if args.action == "arm":
+            state.update(armed=True, since=datetime.now(KST).strftime("%Y-%m-%d"))
+            save_state(state)
+        elif args.action == "disarm":
+            state.update(armed=False, kr_pending=False)
+            save_state(state)
+        print(json.dumps(state, ensure_ascii=False, indent=1))
+        return
 
     now = et_now()
     kst = datetime.now(KST)
@@ -393,11 +489,20 @@ def main():
         live = Namuh("live")
         signal = signal or symbols[0]
         report = [title, f"기준: {TARGETS[args.action]} | RSI 신호 {signal} → 매매 {', '.join(symbols)}"]
+        if args.action == "sell":
+            report = [title, f"기준: {TARGETS['sell']} | RSI 신호 {signal} · 대상: 두 계좌의 미국 보유 종목 전체"]
+            try:
+                report.extend(sell_cycle(live, keys, signal, now, args.force_time, args.dry_run))
+            except MarketClosed as exc:
+                report.append(str(exc))
+            except RuntimeError as exc:
+                report.append(f"오류: {exc}")
+            notify("\n".join(report), args.dry_run, args.kakao)
+            return
         for key in keys:
             report.append(f"■ {ACCOUNTS[key]['label']} ({rule_text(key)})")
             try:
-                runner = run_sell if args.action == "sell" else run_buy
-                report.extend(runner(live, live, key, symbols, signal, now, args.force_time, args.dry_run))
+                report.extend(run_buy(live, live, key, symbols, signal, now, args.force_time, args.dry_run))
             except MarketClosed as exc:
                 report.append(str(exc))
             except RuntimeError as exc:

@@ -1,6 +1,7 @@
-"""RSI(14) 국내주식 자동 매수 프로그램 (주계좌 NHPLUG_ACCOUNT1에만 적용, 매수 전용).
+"""RSI(14) 국내주식 자동 매수·매도 프로그램.
 
-  python trader_kr.py buy             # 15:20 매수 감시·주문
+  python trader_kr.py buy             # 15:20 매수 감시·주문 (주계좌만)
+  python trader_kr.py sell            # 09:30 매도 대기분 처리 (두 계좌의 국내 보유 종목 전체)
   python trader_kr.py buy --dry-run   # 주문 없이 판단 결과만 출력
 
 규칙
@@ -8,7 +9,10 @@
 - 신호: 미국 QQQ의 일봉 RSI(14)(직전 미국장 마감 종가까지). 종목 자체 RSI는 보지 않습니다.
 - 매수: QQQ RSI(14) <= BUY_MAX(30) 이면 두 종목에 원화 예수금 x BUDGET_RATIO(30%)를 균등 분할해
   한국 현재가 지정가로 매수합니다.
-- 매도 전략은 없습니다(중지). 결과는 카카오톡(나와의 채팅)으로 보냅니다.
+- 매도: 미국 쪽 판단(trader.py sell)에서 "QQQ RSI 80 돌파 → 첫 70 이하 하락"이 확인되면 sell_state.json에 국내 매도
+  대기가 표시됩니다. 대기가 있으면 다음 한국장에서 두 계좌의 국내 보유 종목 전체를 현재가 지정가로 전량 매도하고
+  대기를 지웁니다. 대기가 없으면 아무것도 하지 않습니다.
+- 결과는 카카오톡(나와의 채팅)으로 보냅니다.
 """
 import argparse
 import json
@@ -21,16 +25,16 @@ from datetime import datetime, timedelta, timezone
 
 from accounts import ACCOUNTS, check_account, record_trade, require_auto_accounts
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
-from trader import et_now, us_closes
+from trader import et_now, load_state, save_state, us_closes
 
-KR_ACCOUNTS = ("1",)   # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
+KR_ACCOUNTS = ("1",)           # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
+KR_SELL_ACCOUNTS = ("1", "2")  # 국내 자동 매도 대상: 두 계좌
 
 KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
 BUY_MAX = 30.0       # RSI 이하면 매수
-SELL_MIN = 70.0      # RSI 이상이면 매도
 BUDGET_RATIO = 0.30  # 예수금 대비 1회 총 매수 예산
-WINDOWS = {"sell": ((9, 25), (11, 0)), "buy": ((15, 15), (15, 29))}  # 실행 허용 시간(KST)
+WINDOWS = {"buy": ((15, 15), (15, 29)), "sell": ((9, 25), (15, 15))}  # 실행 허용 시간(KST)
 PAUSE = 0.3          # 호출 유량 제한(초당 5건) 대응
 WATCHLIST = ROOT / "watchlist_kr.json"
 DB = ROOT / "orders.sqlite3"
@@ -176,32 +180,27 @@ def log_trade(key, side, symbol, name, qty, price, value, status, dry):
                  result=status, ok=status.startswith("주문 접수"))
 
 
-def run_sell(live, broker, key, symbols, today, dry):
+def run_sell(live, broker, key, today, dry):
+    """계좌의 국내 보유 종목 전체를 현재가 지정가로 전량 매도합니다."""
     info = ACCOUNTS[key]
     account = check_account(post, LIVE, broker.auth(), key)
     _, holdings = balance(broker, account)
-    lines = []
-    held = [s for s in symbols if s in holdings]
-    outside = [h for h in holdings if h not in symbols]
+    held = [code for code, row in holdings.items() if float(row.get("itg_bnc_qty") or 0) > 0]
     if not held:
-        lines.append("감시 종목 중 보유 종목 없음")
+        return ["국내 보유 종목 없음"]
+    lines = []
     for symbol in held:
-        closes, name = quote_closes(live, symbol, today)
-        value, price = rsi(closes), closes[-1]
-        if value < SELL_MIN:
-            lines.append(f"{name} RSI {value:.1f} 유지")
-            continue
+        closes, name = quote_closes(live, symbol, today)   # 휴장이면 MarketClosed
+        price = closes[-1]
         qty = sellable(broker, account, symbol)
         if qty < 1:
-            lines.append(f"{name} RSI {value:.1f} 매도 신호, 매도가능수량 0")
+            lines.append(f"{name} 매도가능수량 0")
             continue
         detail = f"[{info['mode']}] {symbol} 매도 {qty}주 @ {price:,}원"
         status = place(broker, info["mode"], account, "sell", symbol, qty, price,
                        f"auto-{today}-{key}-sell-{symbol}", detail, dry)
-        log_trade(key, "sell", symbol, name, qty, price, value, status, dry)
-        lines.append(f"{name} RSI {value:.1f} → 매도 {qty}주 @{price:,} | {status}")
-    if outside:
-        lines.append(f"감시 제외 보유 {len(outside)}종목(자동 매도 안 함)")
+        log_trade(key, "sell", symbol, name, qty, price, 0.0, status, dry)
+        lines.append(f"{name} 매도 {qty}주 @{price:,} | {status}")
     return lines
 
 
@@ -281,21 +280,31 @@ def notify(text, dry, send_kakao):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="RSI(14) 국내주식 자동 매수")
-    parser.add_argument("action", choices=("buy",))
+    parser = argparse.ArgumentParser(description="RSI(14) 국내주식 자동 매수·매도")
+    parser.add_argument("action", choices=("buy", "sell"))
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
     parser.add_argument("--force-time", action="store_true", help="실행 허용 시간 검사 생략")
-    parser.add_argument("--accounts", default=",".join(KR_ACCOUNTS), help="대상 계좌 번호(1=주계좌만 허용)")
+    parser.add_argument("--accounts", default=None, help="대상 계좌 번호(매수: 1만, 매도: 1,2)")
     args = parser.parse_args()
 
     now = datetime.now(KST)
     today = now.strftime("%Y%m%d")
-    title = f"[국내 자동매수 {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}]"
-    keys = [k.strip() for k in args.accounts.split(",") if k.strip()]
-    problem = require_auto_accounts(keys, KR_ACCOUNTS)
+    sell = args.action == "sell"
+    title = f"[국내 자동{'매도' if sell else '매수'} {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}]"
+    allowed = KR_SELL_ACCOUNTS if sell else KR_ACCOUNTS
+    keys = [k.strip() for k in (args.accounts or ",".join(allowed)).split(",") if k.strip()]
+    problem = require_auto_accounts(keys, allowed)
     if problem:
         sys.exit(problem)
+    state = load_state() if sell else None
+    if sell and not state["kr_pending"]:
+        # 미국 쪽에서 매도 신호가 나지 않았으면 조용히 끝냅니다(알림 없음).
+        LOGS.mkdir(exist_ok=True)
+        with open(LOGS / f"auto_{datetime.now(KST):%Y%m%d}.log", "a", encoding="utf-8") as log:
+            log.write(f"--- {datetime.now(KST):%H:%M:%S}\n{title} 국내 매도 대기 없음 - 건너뜀\n")
+        print("국내 매도 대기 없음")
+        return
 
     start, end = WINDOWS[args.action]
     if not args.force_time and not ((now.hour, now.minute) >= start and (now.hour, now.minute) <= end):
@@ -304,6 +313,30 @@ def main():
         return
 
     try:
+        if sell:
+            live = Namuh("live")
+            report = [title, f"미국 신호(QQQ RSI 80 돌파 후 70 이하 하락)로 대기 중인 국내 매도 ({state.get('kr_since')} 판단)"]
+            ok = True
+            for key in keys:
+                report.append(f"■ {ACCOUNTS[key]['label']}")
+                try:
+                    report.extend(run_sell(live, live, key, today, args.dry_run))
+                except MarketClosed as exc:
+                    ok = False
+                    report.append(str(exc))
+                    break
+                except RuntimeError as exc:
+                    ok = False
+                    report.append(f"오류: {exc}")
+            if ok:
+                report.append("국내 매도 대기를 해제했습니다.")
+                if not args.dry_run:
+                    state.update(kr_pending=False)
+                    save_state(state)
+            else:
+                report.append("일부 실패 → 매도 대기를 유지하고 다음 실행에서 다시 시도합니다.")
+            notify("\n".join(report), args.dry_run, args.kakao)
+            return
         symbols = load_watchlist()
         if not symbols:
             notify(f"{title}\nwatchlist_kr.json에 감시 종목이 없습니다.", args.dry_run, args.kakao)

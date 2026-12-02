@@ -615,9 +615,14 @@ def signal_status(live):
     closes = trader.us_closes(live, signal, sig_quote["date"], now.strftime("%Y%m%d")) + [sig_quote["price"]]
     value = trader.rsi(closes)
     problem = trader.market_problem(sig_quote, now, False) or trader.market_problem(quote, now, False)
-    states = {key: "buy" if is_buy(value, key) else "sell" if is_sell(value, key) else "wait" for key in AUTO_ACCOUNTS}
+    sell_state = trader.load_state()
+    if sell_state["armed"]:
+        sell_kind = "sell" if value <= trader.SELL_TRIGGER else "hold"
+    else:
+        sell_kind = "wait"
+    states = {key: "buy" if is_buy(value, key) else sell_kind for key in AUTO_ACCOUNTS}
     kst = datetime.now(KST)
-    return dict(signal=signal, trade=trade, value=value, states=states, problem=problem, now_et=now,
+    return dict(signal=signal, trade=trade, value=value, states=states, problem=problem, now_et=now, sell_state=sell_state,
                 now_kst=kst, sig_price=sig_quote["price"], trade_price=quote["price"],
                 bid=quote["bid"], ask=quote["ask"], quote_date=sig_quote["date"], quote_time=sig_quote["time"])
 
@@ -627,7 +632,7 @@ def status_panel(status, error):
         return (f'<section class="panel"><h2>현재 신호 상태</h2>'
                 f'<div class="notice" role="alert"><strong>조회할 수 없습니다</strong><p>{e(error)}</p></div></section>')
     v = status["value"]
-    labels = {"buy": ("매수 신호", "up"), "sell": ("매도 신호", "down"), "wait": ("대기", "")}
+    labels = {"buy": ("매수 신호", "up"), "sell": ("매도 신호", "down"), "hold": ("고점 기록 중", ""), "wait": ("대기", "")}
     lines = []
     for key in AUTO_ACCOUNTS:
         rule, state = RULES[key], status["states"][key]
@@ -635,10 +640,12 @@ def status_panel(status, error):
         if state == "buy":
             lines.append(f'{name}: RSI {v:.1f} ≤ {rule["buy_max"]:.0f} → 매수 시각(마감 30분 전)에 {e(status["trade"])}를 예수금 {trader.BUDGET_RATIO * 100:.0f}%로 매수합니다.')
         elif state == "sell":
-            lines.append(f'{name}: RSI {v:.1f} {">" if rule["sell_strict"] else "≥"} {rule["sell_min"]:.0f} → 매도 시각(개장 30분 후)에 {e(status["trade"])} 보유분을 전량 매도합니다.')
+            lines.append(f'{name}: 고점({trader.SELL_ARM:.0f} 돌파) 기록 후 RSI {v:.1f} ≤ {trader.SELL_TRIGGER:.0f} → 매도 시각(개장 30분 후)에 미국 보유 종목을 전량 매도하고, 국내 보유 종목은 다음 한국장에서 전량 매도합니다.')
+        elif state == "hold":
+            lines.append(f'{name}: 고점 기록 중(최고 {status["sell_state"].get("peak")}) · RSI가 {trader.SELL_TRIGGER:.0f} 이하로 처음 내려오면 보유 전량을 매도합니다. 현재 {v:.1f}.')
         else:
-            lines.append(f'{name}: 매수 구간({rule["buy_max"]:.0f} 이하)도 매도 구간({rule["sell_min"]:.0f} {"초과" if rule["sell_strict"] else "이상"})도 아니라 주문하지 않습니다. '
-                         f'매수까지 {v - rule["buy_max"]:.1f}, 매도까지 {rule["sell_min"] - v:.1f} 남았습니다.')
+            lines.append(f'{name}: 매수 구간({rule["buy_max"]:.0f} 이하)이 아니고 고점({trader.SELL_ARM:.0f} 돌파) 기록도 없어 주문하지 않습니다. '
+                         f'매수까지 {v - rule["buy_max"]:.1f}, 고점 기록까지 {trader.SELL_ARM - v:.1f} 남았습니다.')
     detail = "<br>".join(lines)
     et = status["now_et"]
     minutes = et.hour * 60 + et.minute
@@ -678,13 +685,11 @@ def render_rules(status=None, status_error=None):
         signal, symbols = None, []
     signal = signal or (symbols[0] if symbols else "—")
     trade = ", ".join(symbols) or "—"
-    buy_max, sell_min = RULES["2"]["buy_max"], RULES["2"]["sell_min"]   # 흐름도의 기본 기준(퀀트투자용)
-    sell_main = RULES["1"]["sell_min"]
+    buy_max, sell_min, sell_trigger = RULES["2"]["buy_max"], trader.SELL_ARM, trader.SELL_TRIGGER
     ratio = f"{trader.BUDGET_RATIO * 100:.0f}%"
     sw, ew = trader.WINDOWS["sell"], trader.WINDOWS["buy"]
     labels = ", ".join(ACCOUNTS[k]["label"] for k, v in ACCOUNTS.items() if v["auto"])
     skipped = ", ".join(v["label"] for v in ACCOUNTS.values() if not v["auto"])
-    rules_by_account = " · ".join(f'{ACCOUNTS[k]["label"]}: {rule_text(k)}' for k in AUTO_ACCOUNTS)
 
     def box(x, y, w, h, cls, lines, tcls=""):
         rows = "".join(
@@ -711,9 +716,9 @@ def render_rules(status=None, status_error=None):
         # 매도 (왼쪽)
         + box(60, 124, 360, 70, "s-box", ["② 매도 감시 · 개장 30분 후", "10:00 ET = 한국 00:00(동절기) / 23:00(서머타임)"], "s-txt")
         + arrow(240, 194, 240, 226)
-        + diamond(240, 290, "n-box", f"{signal} RSI ≥ {sell_min:.0f} ?", f"주계좌는 {sell_main:.0f} 초과일 때 · 보유 시")
+        + diamond(240, 290, "n-box", f"{sell_min:.0f} 돌파 후 첫 {sell_trigger:.0f} 이하 ?", f"{signal} RSI · 고점 기록 뒤 첫 하락 시")
         + arrow(240, 352, 300, 396) + '<text x="285" y="380" class="lbl s-txt">예</text>'
-        + box(190, 396, 230, 84, "s-box", [f"{trade} 보유 전량 매도", "지정가 = 매수 1호가", "(매도가능수량 전부)"], "s-txt")
+        + box(190, 396, 230, 84, "s-box", ["보유 종목 전체 전량 매도", "지정가 = 매수 1호가", "(미국 즉시 · 국내는 다음 한국장)"], "s-txt")
         + '<path d="M150 322 L110 396" class="line"/><polygon points="104,388 116,390 110,400" class="head"/>'
         + '<text x="100" y="364" class="lbl">아니오</text>'
         + box(60, 396, 100, 84, "n-box", ["유지", "주문 없음"])
@@ -732,15 +737,15 @@ def render_rules(status=None, status_error=None):
         ("휴장·조기 폐장", "신호·매매 종목의 시세가 정규장 중이 아니면 주문하지 않고 \"폐장\" 알림만 보냅니다."),
         ("중복 주문 방지", "같은 날·계좌·종목·방향의 주문은 한 번만 냅니다."),
         ("지정가 보정", f"호가가 현재가에서 {trader.MAX_SPREAD * 100:.0f}% 넘게 벗어나면 현재가로 주문합니다."),
-        ("대상 계좌 제한", f"자동 주문은 {labels}만 합니다." + (f" {skipped}는 조회만 합니다." if skipped else "") + " 계좌마다 매도 기준이 다릅니다."),
+        ("대상 계좌 제한", f"자동 주문은 {labels}만 합니다." + (f" {skipped}는 조회만 합니다." if skipped else "") + " 매도는 두 계좌 모두 같은 기준입니다."),
         ("결과 알림·기록", "카카오톡으로 결과를 보내고, 주문은 자동매매 이력에 남깁니다."),
         ("서머타임 자동", "미국 동부시간으로 판단해 동절기·서머타임 시각을 자동으로 맞춥니다."),
     ]
     gates = "".join(f'<div class="item"><strong>{e(a)}</strong><span>{e(b)}</span></div>' for a, b in gate)
     settings = (
         ("신호 종목 (RSI 계산)", signal), ("매매 종목", trade),
-        ("매수 조건 (두 계좌 공통)", f"RSI({trader.RSI_PERIOD}) ≤ {buy_max:.0f}"), ("매도 조건", f"퀀트투자용 ≥ {sell_min:.0f} · 주계좌 > {sell_main:.0f}"),
-        ("매수 규모", f"달러 예수금의 {ratio}"), ("매도 규모", "매도가능수량 전량"),
+        ("매수 조건 (두 계좌 공통)", f"RSI({trader.RSI_PERIOD}) ≤ {buy_max:.0f}"), ("매도 조건", f"RSI ≥ {sell_min:.0f} 고점 기록 후 첫 ≤ {sell_trigger:.0f} (두 계좌 공통)"),
+        ("매수 규모", f"달러 예수금의 {ratio}"), ("매도 규모", "두 계좌 보유 종목(미국·국내) 전체, 매도가능수량 전량"),
         ("매도 실행 구간 (ET)", f"{sw[0][0]:02d}:{sw[0][1]:02d}~{sw[1][0]:02d}:{sw[1][1]:02d}"),
         ("매수 실행 구간 (ET)", f"{ew[0][0]:02d}:{ew[0][1]:02d}~{ew[1][0]:02d}:{ew[1][1]:02d}"),
     )
@@ -765,7 +770,7 @@ def render_rules(status=None, status_error=None):
 <section class="panel"><h2>매매 흐름도</h2><p>하루 두 번, 미국장 시간에 맞춰 같은 신호(RSI)로 매도와 매수를 각각 판단합니다.</p>
 <div class="diagram" role="region" aria-label="매매 흐름도" tabindex="0">{svg}</div></section>
 {live_panel}<section class="panel"><h2>RSI 구간</h2><p>{e(signal)} 일봉 RSI({trader.RSI_PERIOD}) 값에 따른 동작입니다.</p>
-<div class="barwrap"><div class="bar"><span class="z1" style="flex-grow:{buy_max:.0f}">매수 ≤ {buy_max:.0f}</span><span class="z2" style="flex-grow:{sell_min - buy_max:.0f}">대기</span><span class="z3" style="flex-grow:{100 - sell_min:.0f}">매도 ≥ {sell_min:.0f}</span></div>{marker}</div>
+<div class="barwrap"><div class="bar"><span class="z1" style="flex-grow:{buy_max:.0f}">매수 ≤ {buy_max:.0f}</span><span class="z2" style="flex-grow:{sell_min - buy_max:.0f}">대기</span><span class="z3" style="flex-grow:{100 - sell_min:.0f}">고점 기록 ≥ {sell_min:.0f}</span></div>{marker}</div>
 <div class="scale"><span style="left:0">0</span><span style="left:{buy_max:.0f}%">{buy_max:.0f}</span><span style="left:{sell_min:.0f}%">{sell_min:.0f}</span><span style="left:100%">100</span></div></section>
 <section class="panel"><h2>현재 설정</h2><p>trader.py와 watchlist.json의 값을 그대로 보여줍니다.</p><div class="kv">{kv}</div></section>
 <section class="panel"><h2>안전장치와 공통 규칙</h2><div class="grid2">{gates}</div></section>
