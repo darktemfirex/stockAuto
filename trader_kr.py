@@ -24,10 +24,12 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from accounts import ACCOUNTS, check_account, record_trade, require_auto_accounts
+from kmsg import Brief, short_err, short_status
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 from trader import et_now, load_state, load_weights, save_state, us_closes
 
-KR_ACCOUNTS = ("1",)           # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
+BRIEF = Brief()   # 카카오톡으로 보낼 짧은 요약(상세 리포트는 콘솔·로그에만)
+KR_ACCOUNTS = ("1",)          # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
 KR_SELL_ACCOUNTS = ("1", "2")  # 국내 자동 매도 대상: 두 계좌
 
 KST = timezone(timedelta(hours=9))
@@ -187,6 +189,7 @@ def run_sell(live, broker, key, today, dry):
     _, holdings = balance(broker, account)
     held = [code for code, row in holdings.items() if float(row.get("itg_bnc_qty") or 0) > 0]
     if not held:
+        BRIEF.add(info["label"], "보유 종목 없음")
         return ["국내 보유 종목 없음"]
     lines = []
     for symbol in held:
@@ -195,12 +198,14 @@ def run_sell(live, broker, key, today, dry):
         qty = sellable(broker, account, symbol)
         if qty < 1:
             lines.append(f"{name} 매도가능수량 0")
+            BRIEF.add(info["label"], f"{name} 매도가능수량 0")
             continue
         detail = f"[{info['mode']}] {symbol} 매도 {qty}주 @ {price:,}원"
         status = place(broker, info["mode"], account, "sell", symbol, qty, price,
                        f"auto-{today}-{key}-sell-{symbol}", detail, dry)
         log_trade(key, "sell", symbol, name, qty, price, 0.0, status, dry)
         lines.append(f"{name} 매도 {qty}주 @{price:,} | {status}")
+        BRIEF.add(info["label"], f"{name} 매도 {qty}주 {price:,}원 {short_status(status)}")
     return lines
 
 
@@ -224,8 +229,10 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
             picks.append((symbol, name, value, closes[-1]))
     lines.append(f"예수금 {deposit:,}원 → 예산 {budget:,}원({int(BUDGET_RATIO * 100)}%)")
     lines.append(f"RSI 신호: {signal} {value:.1f} (매수 기준 ≤ {BUY_MAX:.0f})")
+    BRIEF.add(None, f"{signal} RSI {value:.1f} (매수 ≤{BUY_MAX:.0f})")
     if not picks:
         lines.append("매수 신호 없음")
+        BRIEF.add(info["label"], f"매수 신호 없음 (예수금 {deposit:,}원)")
         return lines
     weights = load_weights([s for s, _, _, _ in picks], WATCHLIST)
     total = sum(weights.values())
@@ -237,12 +244,14 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
             qty = min(qty, buyable(broker, account, symbol, price))
         if qty < 1:
             lines.append(f"{name} RSI {value:.1f} 매수 신호, 예산/가능수량 부족으로 건너뜀")
+            BRIEF.add(info["label"], f"{name} 예산·가능수량 부족")
             continue
         detail = f"[{info['mode']}] {symbol} 매수 {qty}주 @ {price:,}원"
         status = place(broker, info["mode"], account, "buy", symbol, qty, price,
                        f"auto-{today}-{key}-buy-{symbol}", detail, dry)
         log_trade(key, "buy", symbol, name, qty, price, value, status, dry)
         lines.append(f"{name} RSI {value:.1f} → 매수 {qty}주 @{price:,} | {status}")
+        BRIEF.add(info["label"], f"{name} 매수 {qty}주 {price:,}원 {short_status(status)}")
     return lines
 
 
@@ -263,13 +272,18 @@ def chunks(text, size=180):
     return out
 
 
-def notify(text, dry, send_kakao):
+def notify(text, dry, send_kakao, short=None):
+    """text(상세)는 콘솔·로그에, short(요약)가 있으면 카카오톡에는 요약만 보냅니다."""
     print(text, flush=True)
     LOGS.mkdir(exist_ok=True)
     with open(LOGS / f"auto_{datetime.now(KST):%Y%m%d}.log", "a", encoding="utf-8") as log:
         log.write(f"--- {datetime.now(KST):%H:%M:%S}\n{text}\n")
+    if dry and short is not None:
+        print("\n--- 카카오톡 요약 미리보기 ---\n" + short, flush=True)
     if dry and not send_kakao:
         return
+    if short is not None:
+        text = short
     try:
         token = kakao_token()
         if not token:
@@ -295,6 +309,7 @@ def main():
     today = now.strftime("%Y%m%d")
     sell = args.action == "sell"
     title = f"[국내 자동{'매도' if sell else '매수'} {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}]"
+    head = f"[국내 {'매도' if sell else '매수'}] {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}"
     allowed = KR_SELL_ACCOUNTS if sell else KR_ACCOUNTS
     keys = [k.strip() for k in (args.accounts or ",".join(allowed)).split(",") if k.strip()]
     problem = require_auto_accounts(keys, allowed)
@@ -312,7 +327,8 @@ def main():
     start, end = WINDOWS[args.action]
     if not args.force_time and not ((now.hour, now.minute) >= start and (now.hour, now.minute) <= end):
         notify(f"{title}\n실행 허용 시간({start[0]:02d}:{start[1]:02d}~{end[0]:02d}:{end[1]:02d})이 아니라 "
-               "건너뜀", args.dry_run, args.kakao)
+               "건너뜀", args.dry_run, args.kakao,
+               f"{head}\n오류: 실행 허용 시간({start[0]:02d}:{start[1]:02d}~{end[0]:02d}:{end[1]:02d}) 밖이라 건너뜀")
         return
 
     try:
@@ -327,10 +343,13 @@ def main():
                 except MarketClosed as exc:
                     ok = False
                     report.append(str(exc))
+                    BRIEF.add(None, "→ 휴장 - 다음 거래일에 재시도")
                     break
                 except RuntimeError as exc:
                     ok = False
                     report.append(f"오류: {exc}")
+                    BRIEF.add(ACCOUNTS[key]["label"], short_err(exc))
+            BRIEF.add(None, "→ 미국 신호로 대기 중이던 매도" + (" 완료" if ok else " 일부 실패(대기 유지)"))
             if ok:
                 report.append("국내 매도 대기를 해제했습니다.")
                 if not args.dry_run:
@@ -338,11 +357,12 @@ def main():
                     save_state(state)
             else:
                 report.append("일부 실패 → 매도 대기를 유지하고 다음 실행에서 다시 시도합니다.")
-            notify("\n".join(report), args.dry_run, args.kakao)
+            notify("\n".join(report), args.dry_run, args.kakao, BRIEF.build(head))
             return
         symbols = load_watchlist()
         if not symbols:
-            notify(f"{title}\nwatchlist_kr.json에 감시 종목이 없습니다.", args.dry_run, args.kakao)
+            notify(f"{title}\nwatchlist_kr.json에 감시 종목이 없습니다.", args.dry_run, args.kakao,
+                   f"{head}\n오류: watchlist_kr.json에 감시 종목 없음")
             return
         live = Namuh("live")
         report = [title, f"감시 종목 {len(symbols)}개"]
@@ -354,12 +374,15 @@ def main():
                 report.extend(run_buy(live, broker, key, symbols, today, args.dry_run))
             except MarketClosed as exc:
                 report.append(str(exc))
+                BRIEF.add(None, "→ 휴장 - 오늘은 매수하지 않음")
                 break
             except RuntimeError as exc:
                 report.append(f"오류: {exc}")
-        notify("\n".join(report), args.dry_run, args.kakao)
+                BRIEF.add(info["label"], short_err(exc))
+        notify("\n".join(report), args.dry_run, args.kakao, BRIEF.build(head))
     except Exception as exc:  # 어떤 실패든 카카오톡으로 알립니다.
-        notify(f"{title}\n실행 실패: {type(exc).__name__}: {exc}", args.dry_run, args.kakao)
+        notify(f"{title}\n실행 실패: {type(exc).__name__}: {exc}", args.dry_run, args.kakao,
+               f"{head}\n{short_err(exc)}")
         raise SystemExit(1)
 
 
