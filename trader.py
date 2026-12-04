@@ -5,7 +5,7 @@
   python trader.py sell --dry-run  # 주문 없이 판단 결과만 출력
 
 규칙
-- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(TQQQ, QLD)로 합니다.
+- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(QLD, BITO)로 합니다.
 - 매도: 신호 RSI(14)가 계좌별 기준(주계좌 80 초과, 퀀트투자용 80 이상)이면 매매 종목의 매도가능수량 전량을 지정가로 매도.
 - 매수: 신호 RSI(14) <= 30 이면 달러 예수금 x BUDGET_RATIO(전량=100%)를 지정가로 매수(종목이 여럿이면 균등 분할).
 - 지정가는 매수=매도1호가(체결 우선), 매도=매수1호가. 호가가 현재가와 2% 넘게 벌어지면 현재가를 씁니다.
@@ -111,7 +111,7 @@ def load_watchlist():
 
 
 def load_weights(symbols, path=WATCHLIST):
-    """종목별 매수 비중(상대값). watchlist의 "weights"에 적고, 없는 종목은 1로 봅니다. 예: QQQ 4 : QLD 4 : TQQQ 2 = 40·40·20%."""
+    """종목별 매수 비중(상대값). watchlist의 "weights"에 적고, 없는 종목은 1로 봅니다. 예: QLD 5 : BITO 5 = 50·50%."""
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     raw = {str(k).strip().upper(): v for k, v in (data.get("weights") or {}).items()}
     weights = {}
