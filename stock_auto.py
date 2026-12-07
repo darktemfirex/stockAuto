@@ -19,7 +19,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def post(url, *, data=None, token=None, form=False, headers=None, include_headers=False):
+def post(url, *, data=None, token=None, form=False, headers=None, include_headers=False, _retried=False):
     request_headers = {"Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
     if token:
         request_headers["Authorization"] = f"Bearer {token}"
@@ -37,7 +37,15 @@ def post(url, *, data=None, token=None, form=False, headers=None, include_header
             reason = f" {body.get('error_code') or body.get('rsp_cd') or ''} {body.get('error_description') or body.get('rsp_msg') or ''}".rstrip()
         except (ValueError, OSError, AttributeError):
             pass
-        raise RuntimeError(f"API HTTP {exc.code}{reason}") from None
+        message = f"API HTTP {exc.code}{reason}"
+        # 오래 켜 둔 프로세스가 들고 있던 토큰이 무효가 되면(IGW40043) 새 토큰을 받아 한 번만 다시 시도합니다.
+        # 모든 호출 경로(Namuh.call, 계좌 확인, 잔고 조회)가 이 함수를 거치므로 여기서 한 번에 처리합니다.
+        if "IGW40043" in message and token and not _retried and token == Namuh._shared.get("token"):
+            Namuh._shared["expires"] = 0
+            fresh = Namuh("live").auth()
+            return post(url, data=data, token=fresh, form=form, headers=headers,
+                        include_headers=include_headers, _retried=True)
+        raise RuntimeError(message) from None
     except (URLError, OSError, ValueError) as exc:
         raise RuntimeError(f"API 연결 또는 응답 오류 ({type(exc).__name__})") from None
 
@@ -92,7 +100,9 @@ class Namuh:
         Namuh._shared["expires"] = value
 
     def auth(self):
-        if time.monotonic() >= self.expires:
+        # 만료 시각은 벽시계(time.time)로 잽니다. time.monotonic은 PC가 절전(Modern Standby)에 있던 시간을 세지 않아
+        # 실제로는 만료된 토큰을 계속 쓰게 될 수 있습니다.
+        if time.time() >= self.expires:
             key = setting("NHPLUG_APP_KEY")
             secret = setting("NHPLUG_APP_SECRET")
             query = urlencode(dict(appkey=key, appsecretkey=secret,
@@ -101,19 +111,11 @@ class Namuh:
             self.token = result.get("access_token")
             if not self.token:
                 raise RuntimeError("나무 접근 토큰을 발급받지 못했습니다.")
-            self.expires = time.monotonic() + max(0, int(result["expires_in"]) - 60)
+            self.expires = time.time() + max(0, int(result["expires_in"]) - 600)   # 만료 10분 전에 미리 갱신
         return self.token
 
     def call(self, path, fields):
-        try:
-            return post(self.base + path, token=self.auth(), data={"Input_0": fields})
-        except RuntimeError as exc:
-            # 다른 프로세스(자동매매 작업 등)가 새 토큰을 발급하면 이 프로세스가 들고 있던 토큰이 무효가 됩니다
-            # (IGW40043 유효하지 않은 token). 저장된 토큰을 버리고 새로 받아 한 번만 다시 시도합니다.
-            if "IGW40043" not in str(exc):
-                raise
-            self.expires = 0
-            return post(self.base + path, token=self.auth(), data={"Input_0": fields})
+        return post(self.base + path, token=self.auth(), data={"Input_0": fields})
 
     def price(self, symbol):
         result = self.call("/krstock/quote/v1/currentPrice", {"iem_cd": symbol, "market_cd": "KRX"})
