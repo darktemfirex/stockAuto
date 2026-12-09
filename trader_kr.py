@@ -359,19 +359,17 @@ def main():
     if problem:
         sys.exit(problem)
     state = load_state() if sell else None
-    if sell and not state["kr_pending"]:
-        # 미국 쪽에서 매도 신호가 나지 않았으면 조용히 끝냅니다(알림 없음).
-        LOGS.mkdir(exist_ok=True)
-        with open(LOGS / f"auto_{datetime.now(KST):%Y%m%d}.log", "a", encoding="utf-8") as log:
-            log.write(f"--- {datetime.now(KST):%H:%M:%S}\n{title} 국내 매도 대기 없음 - 건너뜀\n")
-        print("국내 매도 대기 없음")
-        return
-
     start, end = WINDOWS[args.action]
     if not args.force_time and not ((now.hour, now.minute) >= start and (now.hour, now.minute) <= end):
         notify(f"{title}\n실행 허용 시간({start[0]:02d}:{start[1]:02d}~{end[0]:02d}:{end[1]:02d})이 아니라 "
                "건너뜀", args.dry_run, args.kakao,
                f"{head}\n오류: 실행 허용 시간({start[0]:02d}:{start[1]:02d}~{end[0]:02d}:{end[1]:02d}) 밖이라 건너뜀")
+        return
+
+    if sell and not state["kr_pending"]:
+        # 미국 쪽에서 매도 신호가 나지 않았어도 짧게 알립니다(주문 없음).
+        notify(f"{title}\n미국 매도 신호 없음 - 국내 매도 대기 없음", args.dry_run, args.kakao,
+               f"{head}\n매도 신호 없음 (대기 없음, 주문 없음)")
         return
 
     try:
