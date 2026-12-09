@@ -5,9 +5,10 @@
   python trader.py sell --dry-run  # 주문 없이 판단 결과만 출력
 
 규칙
-- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(QLD, BITO)로 합니다.
-- 매도: 신호 RSI(14)가 계좌별 기준(주계좌 80 초과, 퀀트투자용 80 이상)이면 매매 종목의 매도가능수량 전량을 지정가로 매도.
-- 매수: 신호 RSI(14) <= 30 이면 달러 예수금 x BUDGET_RATIO(전량=100%)를 지정가로 매수(종목이 여럿이면 균등 분할).
+- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(FAI)로 합니다.
+- 매도: 신호 RSI가 80 이상이 되어 고점으로 기록된 뒤 처음 70 이하로 내려오면 보유 종목 전량을 지정가로 매도(매도 뒤 단계매수 기록 초기화).
+- 매수(단계매수): 신호 RSI가 전일 마감 RSI보다 30·20·15 아래로 처음 내려올 때마다 '첫 매수 때 예수금'의 30·30·40%를 지정가로 매수.
+  (accounts.py BUY_STAGES, 진행 상태는 buy_state.json. 하루에 여러 기준을 한꺼번에 내려가면 해당 단계 비율을 합산해 매수)
 - 지정가는 매수=매도1호가(체결 우선), 매도=매수1호가. 호가가 현재가와 2% 넘게 벌어지면 현재가를 씁니다.
 - 실행 시각은 미국 동부시간(서머타임 자동 반영) 기준이며, 허용 구간 밖이면 조용히 건너뜁니다.
 - 대상 계좌는 주계좌(1)와 퀀트투자용(2)뿐입니다. 결과는 카카오톡(나와의 채팅)으로 보냅니다.
@@ -22,7 +23,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import snapshots
-from accounts import (ACCOUNTS, AUTO_ACCOUNTS, RULES, check_account, is_buy, is_sell, record_trade,
+from accounts import (ACCOUNTS, AUTO_ACCOUNTS, BUY_STAGES, RULES, check_account, is_buy, is_sell, record_trade,
                       require_auto_accounts, rule_text)
 from kmsg import Brief, short_err, short_status
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
@@ -35,6 +36,7 @@ SELL_ENABLED = True   # False로 바꾸면 자동 매도가 전부 멈춥니다
 SELL_ARM = 80.0       # 신호 RSI가 이 값 이상이 되면 '고점 도달'로 기록
 SELL_TRIGGER = 70.0   # 고점 도달 뒤 신호 RSI가 이 값 이하로 처음 내려오면 보유 종목 전량 매도
 BRIEF = Brief()   # 카카오톡으로 보낼 짧은 요약(상세 리포트는 콘솔·로그에만)
+BUY_STATE = ROOT / "buy_state.json"   # 계좌별 단계매수 진행 상태(첫 매수 예수금·끝낸 단계)
 STATE = ROOT / "sell_state.json"   # 고점 기록과 국내 매도 대기 상태(두 계좌 공통, 신호가 같으므로)
 BUDGET_RATIO = 1.00  # 달러 예수금 대비 1회 총 매수 예산(1.0 = 전량 매수)
 MAX_SPREAD = 0.02    # 호가가 현재가에서 이 비율 넘게 벗어나면 현재가 사용
@@ -262,8 +264,8 @@ def scan(live, symbol, signal, now, force):
     reason = market_problem(sq, now, force)
     if reason:
         raise MarketClosed(f"{signal}: {reason}")
-    closes = us_closes(live, signal, sq["date"], now.strftime("%Y%m%d")) + [sq["price"]]
-    return q, rsi(closes)
+    past = us_closes(live, signal, sq["date"], now.strftime("%Y%m%d"))
+    return q, rsi(past + [sq["price"]]), rsi(past)   # (시세, 현재 RSI, 전일 마감 RSI)
 
 
 def load_state():
@@ -306,6 +308,8 @@ def run_sell(live, broker, key, value, signal, now, force, dry):
     held = us_held(broker, account)
     if not held:
         BRIEF.add(ACCOUNTS[key]["label"], "보유 종목 없음")
+        if not dry:
+            clear_buy_state(key)
         return ["미국 보유 종목 없음"]
     lines = []
     for symbol in held:
@@ -325,6 +329,8 @@ def run_sell(live, broker, key, value, signal, now, force, dry):
         log_trade(key, "sell", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매도 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
         BRIEF.add(ACCOUNTS[key]["label"], f"{symbol} 매도 {qty}주 ${price:,.2f} {short_status(status)}")
+    if not dry:
+        clear_buy_state(key)   # 전량 매도했으니 단계매수를 처음부터 다시 시작
     return lines
 
 
@@ -381,29 +387,65 @@ def sell_cycle(live, keys, signal, now, force, dry):
     return lines
 
 
+def load_buy_state():
+    """계좌별 단계매수 진행 상태. {계좌키: {"ref": 첫 매수 때 예수금, "done": [끝낸 RSI 기준값], "since": 날짜}}"""
+    try:
+        data = json.loads(BUY_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_buy_state(state):
+    BUY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def clear_buy_state(key):
+    """전량 매도 뒤 단계매수 기록을 지워 다음 매수를 처음부터 시작합니다."""
+    state = load_buy_state()
+    if state.pop(key, None) is not None:
+        save_buy_state(state)
+
+
 def run_buy(live, broker, key, symbols, signal, now, force, dry):
+    """QQQ RSI가 전일 대비 30·20·15 아래로 처음 내려올 때마다 첫 매수 때 예수금의 30·30·40%씩 매수합니다."""
     account = check_account(post, LIVE, broker.auth(), key)
     day = now.strftime("%Y%m%d")
+    label = ACCOUNTS[key]["label"]
     cash = usd_cash(broker, account)
-    budget = cash * BUDGET_RATIO
-    lines, picks, view = [f"달러 예수금 ${cash:,.2f} → 예산 ${budget:,.2f}({int(BUDGET_RATIO * 100)}%)"], [], []
+    state = load_buy_state()
+    cycle = state.get(key) or {}
+    ref = float(cycle.get("ref") or 0)
+    done = [float(x) for x in cycle.get("done") or []]
+    lines = [f"달러 예수금 ${cash:,.2f}" + (f" · 단계매수 기준 예수금 ${ref:,.2f}" if ref else " · 단계매수 시작 전")]
+    quotes, value, prev = {}, None, None
     for symbol in symbols:
-        q, value = scan(live, symbol, signal, now, force)
-        view.append(f"{signal} {value:.1f}")
-        if is_buy(value, key):
-            picks.append((symbol, q, value))
-    lines.append("RSI: " + ", ".join(view))
-    if not BRIEF.common:
-        BRIEF.add(None, f"{signal} RSI {value:.1f} (매수 ≤{RULES[key]['buy_max']:.0f})")
-    if not picks:
-        lines.append("매수 신호 없음")
-        BRIEF.add(ACCOUNTS[key]["label"], "매수 신호 없음")
+        quotes[symbol], value, prev = scan(live, symbol, signal, now, force)
+    if value is None:
+        lines.append("감시 종목이 없습니다")
         return lines
+    stages = " / ".join(f"{t:.0f}→{p * 100:.0f}%" + ("(완료)" if t in done else "") for t, p in BUY_STAGES)
+    lines.append(f"{signal} RSI 전일 {prev:.1f} → 현재 {value:.1f} | 단계: {stages}")
+    if not BRIEF.common:
+        BRIEF.add(None, f"{signal} RSI 전일 {prev:.1f} → 현재 {value:.1f}")
+    due = [(t, p) for t, p in BUY_STAGES if t not in done and prev > t >= value]
+    if not due:
+        lines.append("단계 매수 없음")
+        left = [f"{t:.0f}" for t, _ in BUY_STAGES if t not in done]
+        BRIEF.add(label, "매수 없음" + (f" (대기 단계 {'·'.join(left)})" if left else " (3단계 모두 완료)"))
+        return lines
+    pct = sum(p for _, p in due)
+    base = ref or cash   # 처음 매수 때의 예수금이 기준
+    budget = min(base * pct, cash)
+    names = "·".join(f"{t:.0f}" for t, _ in due)
+    lines.append(f"{names} 하향 → 기준 예수금 ${base:,.2f} x {pct * 100:.0f}% = ${base * pct:,.2f} "
+                 f"(현재 예수금 한도 ${budget:,.2f})")
     weights = load_weights(symbols)
-    total = sum(weights[s] for s, _, _ in picks)
-    for symbol, q, value in picks:
-        per = budget * weights[symbol] / total   # 비중대로 나눈 이 종목의 예산
-        lines.append(f"{symbol} 비중 {weights[symbol] / total * 100:.0f}% → 예산 ${per:,.2f}")
+    total = sum(weights.values())
+    accepted = False
+    for symbol in symbols:
+        q = quotes[symbol]
+        per = budget * weights[symbol] / total
         price = limit_price(q, "buy")
         qty = int(per // price)
         if qty >= 1:
@@ -411,15 +453,20 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
             # 주문가능수량이 장 상태에 따라 0으로 내려오는 경우가 있어 예수금 기준 최대수량도 함께 봅니다.
             qty = min(qty, int(max(number(info.get("orr_pbl_qty")), number(info.get("max_pbl_qty")))))
         if qty < 1:
-            lines.append(f"{symbol} 매수 신호({signal} RSI {value:.1f}), 예산/가능수량 부족으로 건너뜀")
-            BRIEF.add(ACCOUNTS[key]["label"], f"{symbol} 예산·가능수량 부족")
+            lines.append(f"{symbol} 예산 ${per:,.2f} → 예산/가능수량 부족으로 건너뜀")
+            BRIEF.add(label, f"{symbol} {names} 단계 예산·가능수량 부족")
             continue
         detail = f"[live-us] {symbol} 매수 {qty}주 @ ${price:,.2f}"
         status = place(broker, account, "buy", symbol, qty, price,
                        f"auto-{day}-{key}-buy-{symbol}", detail, dry)
         log_trade(key, "buy", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매수 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
-        BRIEF.add(ACCOUNTS[key]["label"], f"{symbol} 매수 {qty}주 ${price:,.2f} {short_status(status)}")
+        BRIEF.add(label, f"{symbol} {qty}주 ${price:,.2f} {short_status(status)} ({names}단계 {pct * 100:.0f}%)")
+        accepted = accepted or status.startswith("주문 접수")
+    if accepted and not dry:
+        state[key] = {"ref": round(base, 2), "done": sorted({*done, *(t for t, _ in due)}, reverse=True),
+                      "since": cycle.get("since") or now.strftime("%Y-%m-%d")}
+        save_buy_state(state)
     return lines
 
 

@@ -23,6 +23,10 @@ RULES = {
 }
 
 
+# 미국 단계매수: 신호 RSI가 전일보다 (기준값) 아래로 처음 내려올 때, 첫 매수 때 예수금의 (비율)만큼 매수
+BUY_STAGES = ((30.0, 0.30), (20.0, 0.30), (15.0, 0.40))
+
+
 def is_buy(value, key):
     return value <= RULES[key]["buy_max"]
 
@@ -34,7 +38,9 @@ def is_sell(value, key):
 
 def rule_text(key):
     rule = RULES[key]
-    return f"매수 RSI ≤ {rule['buy_max']:.0f}, 매도 RSI {'>' if rule['sell_strict'] else '≥'} {rule['sell_min']:.0f}"
+    steps = "·".join(f"{t:.0f}" for t, _ in BUY_STAGES)
+    pcts = "·".join(f"{p * 100:.0f}" for _, p in BUY_STAGES)
+    return f"매수 RSI 전일대비 {steps} 하향 시 {pcts}%, 매도 RSI {rule['sell_min']:.0f} 도달 후 70 이하"
 
 
 def require_auto_accounts(keys, allowed=AUTO_ACCOUNTS):
