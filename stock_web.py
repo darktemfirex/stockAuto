@@ -176,6 +176,7 @@ def day_changes(domestic, overseas, account_key=None):
             base_value = prev * held
             gain = (now - prev) * held
             rows[("kr", code)] = dict(amount=gain, pct=(gain / base_value * 100) if base_value else 0.0,
+                                      base=base_value, bought=bought,
                                       per=(now - prev) if held else 0.0, today=today_label(bought, qty))
             parts["kr"][0] += gain
             parts["kr"][1] += base_value
@@ -195,7 +196,7 @@ def day_changes(domestic, overseas, account_key=None):
             base_value = prev * held          # 달러 기준 기준금액(당일 매수분 제외)
             gain = (now - prev) * held
             rows[("us", symbol)] = dict(amount=gain * fx, pct=(gain / base_value * 100) if base_value else 0.0,
-                                        per=(now - prev) if held else 0.0,
+                                        base=base_value * fx, bought=bought, per=(now - prev) if held else 0.0,
                                         today=today_label(bought, qty))
             parts["us"][0] += gain * fx
             parts["us"][1] += base_value * fx
@@ -237,6 +238,71 @@ def account_view(broker):
         except (OSError, ValueError):
             pass
     return view
+
+
+ALL_ACCOUNT_LABEL = "전체계좌 (주계좌 + 퀀트투자용)"
+ALL_ACCOUNT_KEYS = ("1", "2")
+
+
+def all_accounts_view(brokers):
+    """계좌별 전일 대비를 계산한 뒤 금액과 보유 수량을 합산합니다."""
+    accounts = []
+    for key in ALL_ACCOUNT_KEYS:
+        try:
+            accounts.append(account_view(brokers[key]))
+        except RuntimeError as exc:
+            accounts.append({"domestic_error": str(exc), "overseas_error": str(exc)})
+
+    result = {"changes": {"rows": {}, "total": [0.0, 0.0]}}
+    markets = (
+        ("domestic", "kr", ("tot_aet_amt", "tot_eal_pls", "tot_byn_amt", "dca",
+                            "nxt_dd_dca", "nxt2_dd_dca", "drn_pbl_amt", "nas_amt"),
+         ("itg_bnc_qty", "eal_amt", "eal_pls_amt", "pft_rt")),
+        ("overseas", "us", ("tot_aet_amt", "eal_amt_sum", "eal_pls_sum_amt", "abk_amt", "krw_dca"),
+         ("cns_bse_bnc_qty", "krw_eal_amt", "krw_eal_pls_amt", "eal_pft_rt1")),
+    )
+    for section_name, market, summary_fields, holding_fields in markets:
+        error_key = f"{section_name}_error"
+        result[section_name] = None
+        errors = [f"{ACCOUNTS[key]['label']}: {view.get(error_key) or '조회 결과 없음'}"
+                  for key, view in zip(ALL_ACCOUNT_KEYS, accounts) if not view.get(section_name)]
+        result[error_key] = " / ".join(errors) if errors else None
+        if errors:
+            continue
+
+        qty, value, pnl, rate = holding_fields
+        balances = [view[section_name] for view in accounts]
+        summary = {}
+        for field in summary_fields:
+            values = [balance.get(field) for balance, _ in balances]
+            summary[field] = sum(float(item) for item in values) if all(
+                item not in (None, "") for item in values) else None
+        holdings, changes = {}, {}
+        for view, (_, rows) in zip(accounts, balances):
+            daily = (view.get("changes") or {}).get("rows", {})
+            for row in rows:
+                code = row["iem_cd"]
+                if code not in holdings:
+                    holdings[code] = {**row, qty: 0.0, value: 0.0, pnl: 0.0}
+                for field in (qty, value, pnl):
+                    holdings[code][field] += float(row.get(field) or 0)
+                changes.setdefault(code, []).append(daily.get((market, code)))
+        for code, row in holdings.items():
+            cost = row[value] - row[pnl]
+            row[rate] = row[pnl] / cost * 100 if cost else None
+            daily = changes[code]
+            if all(daily):
+                amount = sum(change["amount"] for change in daily)
+                base = sum(change["base"] for change in daily)
+                bought = sum(change["bought"] for change in daily)
+                result["changes"]["rows"][(market, code)] = dict(
+                    amount=amount, pct=amount / base * 100 if base else 0.0,
+                    today=today_label(bought, row[qty]))
+        result[section_name] = summary, list(holdings.values())
+        if all(view.get("changes") for view in accounts):
+            for index in (0, 1):
+                result["changes"]["total"][index] += sum(view["changes"][market][index] for view in accounts)
+    return result
 
 
 STYLE = """:root {color-scheme:light; --bg:#f2f6f3; --surface:#fff; --surface2:#f6f9f7; --card:#f9fbfa; --ink:#142420; --muted:#50665d; --line:#dce6e0; --accent:#11614a; --accent-hover:#084b37; --on-accent:#fff; --input-line:#acbdb3; --head:#132e26; --head-ink:#fff; --env-ink:#d9efe4; --env-line:#618074; --hover:#eef6f2; --row-hover:#f6faf7; --chip:#eef2ef; --ok-ink:#11614a; --ok-bg:#e6f4ee; --fail-ink:#8a3035; --fail-bg:#fcecee; --buy-ink:#9b3037; --buy-bg:#fcecee; --sell-ink:#234a99; --sell-bg:#edf2fd; --up:#c0262d; --down:#1f4fb0; --notice:#8a3035; --d-line:#6f8a7f; --d-n-fill:#f6f9f7; --d-n-stroke:#9db3a8; --focus:#196fbe; --z1:#9b3037; --z2:#8aa196; --z3:#234a99}
@@ -515,7 +581,9 @@ def render(mode, view, error, acct="1"):
     acct_options = "".join(
         f'<option value="{key}" {"selected" if key == acct else ""}>{e(info["label"])}</option>'
         for key, info in ACCOUNTS.items())
+    acct_options += f'<option value="all" {"selected" if acct == "all" else ""}>{e(ALL_ACCOUNT_LABEL)}</option>'
     environment = ("예시 데이터" if mode == "demo" else
+                   f"{ALL_ACCOUNT_LABEL} · 실계좌" if acct == "all" else
                    f'{ACCOUNTS[acct]["label"]} · {"모의계좌" if ACCOUNTS[acct]["mode"] == "mock" else "실계좌"}')
     if error:
         sections = section("조회 결과", "", error_box(error))
@@ -529,6 +597,8 @@ def render(mode, view, error, acct="1"):
         # 통합(원화): 국내 총자산은 외화 예수금(원화환산)을 이미 포함하므로 미국 주식 평가금액만 더합니다.
         if domestic and overseas:
             total = float(dom_sum.get("tot_aet_amt") or 0) + float(ovs_sum.get("eal_amt_sum") or 0)
+        elif acct == "all":
+            total = None
         elif domestic:
             total = float(dom_sum.get("tot_aet_amt") or 0)
         elif overseas:
@@ -969,11 +1039,12 @@ def handler_for(mode, brokers):
                 self.respond(200, render_history(rows, acct))
                 return
             acct = query.get("acct", ["1"])[0]
-            if acct not in ACCOUNTS:
+            if acct != "all" and acct not in ACCOUNTS:
                 acct = "1"
             data, error, http_status = None, None, 200
             try:
                 data = ({"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS} if mode == "demo"
+                        else all_accounts_view(brokers) if acct == "all"
                         else account_view(brokers[acct]))
             except RuntimeError as exc:
                 error, http_status = str(exc), 502
