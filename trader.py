@@ -26,6 +26,7 @@ import snapshots
 from accounts import (ACCOUNTS, AUTO_ACCOUNTS, BUY_STAGES, RULES, check_account, is_buy, is_sell, record_trade,
                       require_auto_accounts, rule_text)
 from kmsg import Brief, short_err, short_status
+from market_hours import MarketClosed, MarketStatusError, require_market_open
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 
 KST = timezone(timedelta(hours=9))
@@ -48,10 +49,6 @@ PAUSE = 0.4          # 호출 유량 제한 대응
 WATCHLIST = ROOT / "watchlist.json"
 DB = ROOT / "orders.sqlite3"
 LOGS = ROOT / "logs"
-
-
-class MarketClosed(RuntimeError):
-    pass
 
 
 def pause():
@@ -220,6 +217,7 @@ def place(broker, account, side, symbol, qty, price, key, detail, dry):
     """중복 방지 후 미국주식 지정가 주문. 결과 문장을 돌려줍니다."""
     if dry:
         return "주문 예정(dry-run)"
+    require_market_open("XNYS")
     with db() as conn:
         try:
             with conn:
@@ -457,8 +455,13 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
             BRIEF.add(label, f"{symbol} {names} 단계 예산·가능수량 부족")
             continue
         detail = f"[live-us] {symbol} 매수 {qty}주 @ ${price:,.2f}"
-        status = place(broker, account, "buy", symbol, qty, price,
-                       f"auto-{day}-{key}-buy-{symbol}", detail, dry)
+        try:
+            status = place(broker, account, "buy", symbol, qty, price,
+                           f"auto-{day}-{key}-buy-{symbol}", detail, dry)
+        except MarketStatusError as exc:
+            lines.append(str(exc))
+            BRIEF.add(label, str(exc))
+            break
         log_trade(key, "buy", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매수 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
         BRIEF.add(label, f"{symbol} {qty}주 ${price:,.2f} {short_status(status)} ({names}단계 {pct * 100:.0f}%)")
@@ -530,7 +533,7 @@ def main():
                         help="arm/disarm/status: 고점 기록 수동 설정·해제·확인")
     parser.add_argument("--dry-run", action="store_true", help="주문하지 않고 판단만 출력")
     parser.add_argument("--kakao", action="store_true", help="dry-run에서도 카카오톡 전송")
-    parser.add_argument("--force-time", action="store_true", help="시간·장 상태 검사 생략(점검용)")
+    parser.add_argument("--force-time", action="store_true", help="전략 실행 시간 검사 생략(장 외 점검은 --dry-run과 함께 사용)")
     parser.add_argument("--accounts", default=",".join(AUTO_ACCOUNTS),
                         help="대상 계좌 번호(1=주계좌, 2=퀀트투자용만 허용)")
     args = parser.parse_args()
@@ -571,6 +574,8 @@ def main():
         return
 
     try:
+        if not (args.force_time and args.dry_run):
+            require_market_open("XNYS")
         signal, symbols = load_watchlist()
         if not symbols:
             notify(f"{title}\nwatchlist.json에 감시 종목이 없습니다.", args.dry_run, args.kakao,
@@ -602,6 +607,8 @@ def main():
                 report.append(f"오류: {exc}")
                 BRIEF.add(ACCOUNTS[key]["label"], short_err(exc))
         notify("\n".join(report), args.dry_run, args.kakao, BRIEF.build(head))
+    except MarketClosed as exc:
+        notify(f"{title}\n{exc}", args.dry_run, args.kakao, f"{head}\n{exc}")
     except Exception as exc:  # 어떤 실패든 카카오톡으로 알립니다.
         notify(f"{title}\n실행 실패: {type(exc).__name__}: {exc}", args.dry_run, args.kakao,
                f"{head}\n{short_err(exc)}")

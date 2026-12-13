@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 from accounts import ACCOUNTS, BUY_STAGES, check_account, record_trade, require_auto_accounts
 from kmsg import Brief, short_err, short_status
+from market_hours import MarketClosed, MarketStatusError, require_market_open
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 from trader import et_now, load_state, load_weights, save_state, us_closes
 
@@ -41,10 +42,6 @@ PAUSE = 0.3          # 호출 유량 제한(초당 5건) 대응
 WATCHLIST = ROOT / "watchlist_kr.json"
 DB = ROOT / "orders.sqlite3"
 LOGS = ROOT / "logs"
-
-
-class MarketClosed(RuntimeError):
-    pass
 
 
 def pause():
@@ -148,6 +145,7 @@ def place(broker, mode, account, side, symbol, qty, price, key, detail, dry):
     """중복 방지 후 지정가 주문. 결과 문장을 돌려줍니다."""
     if dry:
         return "주문 예정(dry-run)"
+    require_market_open("XKRX")
     with db() as conn:
         try:
             with conn:
@@ -285,8 +283,13 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
             BRIEF.add(info["label"], f"{name} {names}단계 예산·가능수량 부족")
             continue
         detail = f"[{info['mode']}] {symbol} 매수 {qty}주 @ {price:,}원"
-        status = place(broker, info["mode"], account, "buy", symbol, qty, price,
-                       f"auto-{today}-{key}-buy-{symbol}", detail, dry)
+        try:
+            status = place(broker, info["mode"], account, "buy", symbol, qty, price,
+                           f"auto-{today}-{key}-buy-{symbol}", detail, dry)
+        except MarketStatusError as exc:
+            lines.append(str(exc))
+            BRIEF.add(info["label"], str(exc))
+            break
         log_trade(key, "buy", symbol, name, qty, price, value, status, dry)
         lines.append(f"{name} RSI {value:.1f} → 매수 {qty}주 @{price:,} | {status}")
         BRIEF.add(info["label"], f"{name} {qty}주 {price:,}원 {short_status(status)} ({names}단계 {pct * 100:.0f}%)")
@@ -373,6 +376,8 @@ def main():
         return
 
     try:
+        if not (args.force_time and args.dry_run):
+            require_market_open("XKRX")
         if sell:
             live = Namuh("live")
             report = [title, f"미국 신호(QQQ RSI 80 돌파 후 70 이하 하락)로 대기 중인 국내 매도 ({state.get('kr_since')} 판단)"]
@@ -421,6 +426,8 @@ def main():
                 report.append(f"오류: {exc}")
                 BRIEF.add(info["label"], short_err(exc))
         notify("\n".join(report), args.dry_run, args.kakao, BRIEF.build(head))
+    except MarketClosed as exc:
+        notify(f"{title}\n{exc}", args.dry_run, args.kakao, f"{head}\n{exc}")
     except Exception as exc:  # 어떤 실패든 카카오톡으로 알립니다.
         notify(f"{title}\n실행 실패: {type(exc).__name__}: {exc}", args.dry_run, args.kakao,
                f"{head}\n{short_err(exc)}")
