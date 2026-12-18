@@ -6,7 +6,8 @@ import re
 import sqlite3
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from contextlib import closing
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
@@ -19,7 +20,77 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def post(url, *, data=None, token=None, form=False, headers=None, include_headers=False, _retried=False):
+RATE_DB = ROOT / "nh_rate.sqlite3"
+BACKOFF = (2, 4, 8)
+
+
+def wait_for_slot():
+    # 웹 서버와 예약 작업이 같은 DB에서 다음 호출 시각을 공유합니다.
+    with closing(sqlite3.connect(RATE_DB, timeout=60)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS rate (id INTEGER PRIMARY KEY, last REAL)")
+        row = db.execute("SELECT last FROM rate WHERE id=1").fetchone()
+        if row:
+            delay = row[0] + 1 - time.monotonic()
+            if delay > 0:
+                time.sleep(min(delay, 1))  # 재부팅 시 이전 monotonic 값은 무효
+        db.execute("INSERT OR REPLACE INTO rate VALUES (1, ?)", (time.monotonic(),))
+
+
+def log_api_error(path, message):
+    try:
+        folder = ROOT / "logs"
+        folder.mkdir(exist_ok=True)
+        with (folder / "nh_api.log").open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {path} {message}\n")
+    except OSError:
+        pass  # 로그 실패가 주문 응답을 가리지 않도록 합니다.
+
+
+def post(url, *, data=None, token=None, form=False, headers=None, include_headers=False):
+    options = dict(data=data, form=form, headers=headers, include_headers=include_headers)
+    if not url.startswith((LIVE + "/", MOCK + "/")):
+        return _post_once(url, token=token, **options)
+    path = urlsplit(url).path  # 토큰 발급 URL의 키와 시크릿은 기록하지 않습니다.
+    # 주문과 미분류 API는 토큰 만료 시에도 재전송하지 않습니다.
+    retryable = path in ("/oauth2/token", "/n2/acctinfo") or bool(
+        re.fullmatch(r"/(?:kr|gb)stock/(?:quote|inquiry)/v1/\w+", path))
+    delays = iter(BACKOFF)
+    refreshed = False
+    while True:
+        wait_for_slot()
+        try:
+            response = _post_once(url, token=token, **options)
+            body = response[0] if include_headers else response
+            if isinstance(body, dict):
+                code = body.get("error_code") or body.get("rsp_cd")
+                if code in ("IGW42903", "IGW40043"):
+                    raise RuntimeError(f"API {code}")
+            return response
+        except RuntimeError as exc:
+            message = str(exc)
+            code = re.search(r"\bIGW\d+\b", message)
+            error = code.group() if code else "unknown"
+            status = re.match(r"API HTTP \d+", message)
+            detail = f"{status.group() if status else 'API'} {error}"
+            if retryable and error == "IGW42903":
+                delay = next(delays, None)
+                if delay is not None:
+                    log_api_error(path, f"{detail} retry in {delay}s")
+                    time.sleep(delay)
+                    continue
+            log_api_error(path, detail)
+            if error == "IGW40043" and token:
+                if token == Namuh._shared.get("token"):
+                    Namuh._shared["expires"] = 0
+                if retryable and not refreshed:
+                    refreshed = True
+                    token = Namuh("live").auth()
+                    continue
+            raise
+
+
+def _post_once(url, *, data=None, token=None, form=False, headers=None, include_headers=False):
     request_headers = {"Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
     if token:
         request_headers["Authorization"] = f"Bearer {token}"
@@ -38,13 +109,6 @@ def post(url, *, data=None, token=None, form=False, headers=None, include_header
         except (ValueError, OSError, AttributeError):
             pass
         message = f"API HTTP {exc.code}{reason}"
-        # 오래 켜 둔 프로세스가 들고 있던 토큰이 무효가 되면(IGW40043) 새 토큰을 받아 한 번만 다시 시도합니다.
-        # 모든 호출 경로(Namuh.call, 계좌 확인, 잔고 조회)가 이 함수를 거치므로 여기서 한 번에 처리합니다.
-        if "IGW40043" in message and token and not _retried and token == Namuh._shared.get("token"):
-            Namuh._shared["expires"] = 0
-            fresh = Namuh("live").auth()
-            return post(url, data=data, token=fresh, form=form, headers=headers,
-                        include_headers=include_headers, _retried=True)
         raise RuntimeError(message) from None
     except (URLError, OSError, ValueError) as exc:
         raise RuntimeError(f"API 연결 또는 응답 오류 ({type(exc).__name__})") from None

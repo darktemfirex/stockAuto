@@ -1,16 +1,18 @@
-"""카카오톡 알림용 짧은 요약 메시지 만들기 (미국·국내 자동매매 공통).
+"""국내·미국 자동매매 카카오톡 요약."""
 
-상세 리포트는 콘솔과 logs/ 파일에만 남기고, 카카오톡에는 아래 형식의 요약만 보냅니다.
 
-  [미국 매수] 12/03 05:30
-  QQQ RSI 41.2 (매수 ≤30)
-  → 매수 신호 없음
+def heading(market, action, now, dry):
+    side = "매도" if action == "sell" else "매수"
+    return f"[{market} {side}] {now:%m/%d %H:%M} KST" + (" (모의 실행)" if dry else "")
 
-  [미국 매수] 12/03 05:30
-  QQQ RSI 28.4 (매수 ≤30)
-  주계좌 QLD 10주 $85.20 접수
-  퀀트투자용 TQQQ 5주 $60.10 접수
-"""
+
+def buy_wait(left):
+    return "매수 신호 없음 · 대기 RSI " + "·".join(left) if left else "매수 단계 모두 완료"
+
+
+def order_line(name, qty, price, status, stages=None, pct=None):
+    line = f"{name} {qty}주 × {price} · {short_status(status)}"
+    return line if stages is None else f"{line} (RSI {stages} · {pct:.0%})"
 
 
 def short_status(status):
@@ -42,6 +44,18 @@ class Brief:
         self.common = []
         self.rows = []   # (계좌 라벨, 글)
 
+    def buy_signal(self, signal, prev, value):
+        line = f"{signal} RSI(14) | 전일 {prev:.1f} → 최근 {value:.1f}"
+        if line not in self.common:
+            self.add(None, line)
+
+    def sell_signal(self, signal, value, day, arm, trigger):
+        line = f"{signal} RSI(14)"
+        if value is not None and day:
+            line += f" | {value:.1f} ({day} 미국 판단)"
+        self.add(None, line)
+        self.add(None, f"매도 기준 | {arm:.0f} 이상 도달 후 {trigger:.0f} 이하")
+
     def add(self, label, text):
         if label is None:
             self.common.append(text)
@@ -56,9 +70,9 @@ class Brief:
             if label not in labels:
                 labels.append(label)
         texts = {text for _, text in rows}
-        if len(labels) > 1 and len(texts) == 1:
+        if len(labels) > 1 and len(texts) == 1 and "주 × " not in rows[0][1]:
             # 모든 계좌가 같은 결과(예: 같은 오류, 같은 '신호 없음')이면 한 줄로 합칩니다.
             lines.append(f"→ {rows[0][1]}")
         else:
-            lines += [f"{label} {text}" for label, text in rows]
+            lines += [f"{label} | {text}" for label, text in rows]
         return "\n".join(lines)

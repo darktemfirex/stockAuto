@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 import snapshots
 from accounts import (ACCOUNTS, AUTO_ACCOUNTS, BUY_STAGES, RULES, check_account, is_buy, is_sell, record_trade,
                       require_auto_accounts, rule_text)
-from kmsg import Brief, short_err, short_status
+from kmsg import Brief, buy_wait, heading, order_line, short_err
 from market_hours import MarketClosed, MarketStatusError, require_market_open
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
 
@@ -45,14 +45,9 @@ MAX_SPREAD = 0.02    # 호가가 현재가에서 이 비율 넘게 벗어나면 
 WINDOWS = {"sell": ((9, 55), (10, 30)), "buy": ((15, 25), (15, 55))}
 TARGETS = {"sell": "개장 30분 후 10:00 ET", "buy": "마감 30분 전 15:30 ET"}
 SESSION = (9 * 60 + 30, 16 * 60)   # 정규장(분)
-PAUSE = 0.4          # 호출 유량 제한 대응
 WATCHLIST = ROOT / "watchlist.json"
 DB = ROOT / "orders.sqlite3"
 LOGS = ROOT / "logs"
-
-
-def pause():
-    time.sleep(PAUSE)
 
 
 # ---------- 시간 (미국 동부, 서머타임 자동) ----------
@@ -132,9 +127,7 @@ def number(value):
 
 
 def api(broker, path, fields):
-    result = broker.call(path, fields)
-    pause()
-    return result
+    return broker.call(path, fields)
 
 
 def us_quote(live, symbol):
@@ -271,7 +264,7 @@ def load_state():
         data = json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    return {"armed": bool(data.get("armed")), "peak": data.get("peak"), "since": data.get("since"),
+    return {"sell_signal": data.get("sell_signal"), "armed": bool(data.get("armed")), "peak": data.get("peak"), "since": data.get("since"),
             "kr_pending": bool(data.get("kr_pending")), "kr_since": data.get("kr_since")}
 
 
@@ -326,7 +319,7 @@ def run_sell(live, broker, key, value, signal, now, force, dry):
                        f"auto-{day}-{key}-sell-{symbol}", detail, dry)
         log_trade(key, "sell", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매도 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
-        BRIEF.add(ACCOUNTS[key]["label"], f"{symbol} 매도 {qty}주 ${price:,.2f} {short_status(status)}")
+        BRIEF.add(ACCOUNTS[key]["label"], order_line(symbol, qty, f"${price:,.2f}", status))
     if not dry:
         clear_buy_state(key)   # 전량 매도했으니 단계매수를 처음부터 다시 시작
     return lines
@@ -337,7 +330,10 @@ def sell_cycle(live, keys, signal, now, force, dry):
     value = closed_rsi(live, signal, now, force)
     state = load_state()
     lines = [f"RSI 신호: {signal} {value:.1f} (≥{SELL_ARM:.0f} 고점 기록 → 이후 ≤{SELL_TRIGGER:.0f} 첫 하락 시 전량 매도)"]
-    BRIEF.add(None, f"{signal} RSI {value:.1f} (고점 ≥{SELL_ARM:.0f} → 매도 ≤{SELL_TRIGGER:.0f})")
+    day = now.strftime("%Y-%m-%d")
+    BRIEF.sell_signal(signal, value, day, SELL_ARM, SELL_TRIGGER)
+    if not state["kr_pending"]:
+        state["sell_signal"] = dict(symbol=signal, value=round(value, 1), day=day)
     if not state["armed"]:
         if value >= SELL_ARM:
             state.update(armed=True, peak=round(value, 1), since=now.strftime("%Y-%m-%d"))
@@ -346,7 +342,9 @@ def sell_cycle(live, keys, signal, now, force, dry):
             BRIEF.add(None, f"→ {SELL_ARM:.0f} 도달: 고점 기록, {SELL_TRIGGER:.0f} 이하 하락 시 매도")
             lines.append(f"{SELL_ARM:.0f} 돌파 → 고점 기록. 이후 {SELL_TRIGGER:.0f} 이하로 처음 내려오면 보유 전량 매도합니다.")
         else:
-            BRIEF.add(None, "→ 매도 대기 없음")
+            if not dry and not state["kr_pending"]:
+                save_state(state)
+            BRIEF.add(None, "→ 매도 신호 없음")
             lines.append(f"고점({SELL_ARM:.0f} 돌파) 기록 없음 → 매도 대기 없음")
         return lines
     peak = round(max(float(state.get("peak") or 0), value), 1)
@@ -375,7 +373,8 @@ def sell_cycle(live, keys, signal, now, force, dry):
     if ok:
         lines.append("국내 보유분은 다음 한국 개장 후(09:30)에 매도합니다.")
         if not dry:
-            state.update(armed=False, kr_pending=True, kr_since=now.strftime("%Y-%m-%d"))
+            state.update(armed=False, kr_pending=True, kr_since=day,
+                         sell_signal=dict(symbol=signal, value=round(value, 1), day=day))
             save_state(state)
     else:
         lines.append("일부 실패 → 고점 기록을 유지하고 다음 실행에서 다시 시도합니다.")
@@ -424,13 +423,12 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
         return lines
     stages = " / ".join(f"{t:.0f}→{p * 100:.0f}%" + ("(완료)" if t in done else "") for t, p in BUY_STAGES)
     lines.append(f"{signal} RSI 전일 {prev:.1f} → 현재 {value:.1f} | 단계: {stages}")
-    if not BRIEF.common:
-        BRIEF.add(None, f"{signal} RSI 전일 {prev:.1f} → 현재 {value:.1f}")
+    BRIEF.buy_signal(signal, prev, value)
     due = [(t, p) for t, p in BUY_STAGES if t not in done and prev > t >= value]
     if not due:
         lines.append("단계 매수 없음")
         left = [f"{t:.0f}" for t, _ in BUY_STAGES if t not in done]
-        BRIEF.add(label, "매수 없음" + (f" (대기 단계 {'·'.join(left)})" if left else " (3단계 모두 완료)"))
+        BRIEF.add(label, buy_wait(left) + f" · 예수금 ${cash:,.2f}")
         return lines
     pct = sum(p for _, p in due)
     base = ref or cash   # 처음 매수 때의 예수금이 기준
@@ -452,7 +450,7 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
             qty = min(qty, int(max(number(info.get("orr_pbl_qty")), number(info.get("max_pbl_qty")))))
         if qty < 1:
             lines.append(f"{symbol} 예산 ${per:,.2f} → 예산/가능수량 부족으로 건너뜀")
-            BRIEF.add(label, f"{symbol} {names} 단계 예산·가능수량 부족")
+            BRIEF.add(label, f"{symbol} {names}단계 예산·가능수량 부족")
             continue
         detail = f"[live-us] {symbol} 매수 {qty}주 @ ${price:,.2f}"
         try:
@@ -464,7 +462,7 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
             break
         log_trade(key, "buy", symbol, q["name"], qty, price, value, status, dry)
         lines.append(f"{symbol} 매수 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
-        BRIEF.add(label, f"{symbol} {qty}주 ${price:,.2f} {short_status(status)} ({names}단계 {pct * 100:.0f}%)")
+        BRIEF.add(label, order_line(symbol, qty, f"${price:,.2f}", status, names, pct))
         accepted = accepted or status.startswith("주문 접수")
     if accepted and not dry:
         state[key] = {"ref": round(base, 2), "done": sorted({*done, *(t for t, _ in due)}, reverse=True),
@@ -551,7 +549,7 @@ def main():
 
     now = et_now()
     kst = datetime.now(KST)
-    head = f"[미국 {'매도' if args.action == 'sell' else '매수'}] {kst:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}"
+    head = heading("미국", args.action, kst, args.dry_run)
     title = (f"[자동매매 {'매도' if args.action == 'sell' else '매수'} "
              f"{kst:%m/%d %H:%M} KST / {now:%H:%M} ET{' DRY-RUN' if args.dry_run else ''}]")
     keys = [k.strip() for k in args.accounts.split(",") if k.strip()]

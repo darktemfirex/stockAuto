@@ -25,10 +25,10 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from accounts import ACCOUNTS, BUY_STAGES, check_account, record_trade, require_auto_accounts
-from kmsg import Brief, short_err, short_status
+from kmsg import Brief, buy_wait, heading, order_line, short_err
 from market_hours import MarketClosed, MarketStatusError, require_market_open
 from stock_auto import LIVE, ROOT, Namuh, kakao, kakao_token, post
-from trader import et_now, load_state, load_weights, save_state, us_closes
+from trader import SELL_ARM, SELL_TRIGGER, et_now, load_state, load_weights, save_state, us_closes
 
 BRIEF = Brief()   # 카카오톡으로 보낼 짧은 요약(상세 리포트는 콘솔·로그에만)
 KR_ACCOUNTS = ("1",)          # 국내 자동 매수 대상: NHPLUG_ACCOUNT1(주계좌)만 허용
@@ -38,14 +38,9 @@ KST = timezone(timedelta(hours=9))
 RSI_PERIOD = 14
 BUY_STATE = ROOT / "buy_state_kr.json"   # 계좌별 단계매수 진행 상태(첫 매수 예수금·끝낸 단계)
 WINDOWS = {"buy": ((15, 15), (15, 29)), "sell": ((9, 25), (15, 15))}  # 실행 허용 시간(KST)
-PAUSE = 0.3          # 호출 유량 제한(초당 5건) 대응
 WATCHLIST = ROOT / "watchlist_kr.json"
 DB = ROOT / "orders.sqlite3"
 LOGS = ROOT / "logs"
-
-
-def pause():
-    time.sleep(PAUSE)
 
 
 # ---------- 지표 ----------
@@ -84,7 +79,6 @@ def quote_closes(live, symbol, today):
     result = live.call("/krstock/quote/v1/period", {
         "market_cd": "KRX", "iem_cd": symbol, "edate": today, "array_cnt": "100",
         "gubun": "1", "view_main_yn": "Y"})
-    pause()
     bars = result.get("Output_1")
     if not isinstance(bars, list) or not bars:
         raise RuntimeError(f"{symbol} 일봉 조회 실패 ({result.get('rsp_cd')} {result.get('rsp_msg')})")
@@ -97,9 +91,7 @@ def quote_closes(live, symbol, today):
 
 
 def api(broker, path, fields):
-    result = broker.call(path, fields)
-    pause()
-    return result
+    return broker.call(path, fields)
 
 
 def balance(broker, account):
@@ -205,7 +197,7 @@ def run_sell(live, broker, key, today, dry):
                        f"auto-{today}-{key}-sell-{symbol}", detail, dry)
         log_trade(key, "sell", symbol, name, qty, price, 0.0, status, dry)
         lines.append(f"{name} 매도 {qty}주 @{price:,} | {status}")
-        BRIEF.add(info["label"], f"{name} 매도 {qty}주 {price:,}원 {short_status(status)}")
+        BRIEF.add(info["label"], order_line(name, qty, f"{price:,}원", status))
     if not dry:
         clear_buy_state(key)   # 전량 매도했으니 단계매수를 처음부터 다시 시작
     return lines
@@ -255,13 +247,12 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
         quotes[symbol] = (name, closes[-1])
     stages = " / ".join(f"{t:.0f}→{p * 100:.0f}%" + ("(완료)" if t in done else "") for t, p in BUY_STAGES)
     lines.append(f"RSI 신호: {signal} 전일 {prev:.1f} → 현재 {value:.1f} | 단계: {stages}")
-    BRIEF.add(None, f"{signal} RSI 전일 {prev:.1f} → 현재 {value:.1f}")
+    BRIEF.buy_signal(signal, prev, value)
     due = [(t, p) for t, p in BUY_STAGES if t not in done and prev > t >= value]
     if not due:
         lines.append("단계 매수 없음")
         left = [f"{t:.0f}" for t, _ in BUY_STAGES if t not in done]
-        BRIEF.add(info["label"], "매수 없음" + (f" (대기 단계 {'·'.join(left)}, 예수금 {deposit:,}원)" if left
-                                                 else " (3단계 모두 완료)"))
+        BRIEF.add(info["label"], buy_wait(left) + f" · 예수금 {deposit:,}원")
         return lines
     pct = sum(p for _, p in due)
     base = ref or deposit   # 처음 매수 때의 예수금이 기준
@@ -292,7 +283,7 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
             break
         log_trade(key, "buy", symbol, name, qty, price, value, status, dry)
         lines.append(f"{name} RSI {value:.1f} → 매수 {qty}주 @{price:,} | {status}")
-        BRIEF.add(info["label"], f"{name} {qty}주 {price:,}원 {short_status(status)} ({names}단계 {pct * 100:.0f}%)")
+        BRIEF.add(info["label"], order_line(name, qty, f"{price:,}원", status, names, pct))
         accepted = accepted or status.startswith("주문 접수")
     if accepted and not dry:
         state[key] = {"ref": base, "done": sorted({*done, *(t for t, _ in due)}, reverse=True),
@@ -355,7 +346,7 @@ def main():
     today = now.strftime("%Y%m%d")
     sell = args.action == "sell"
     title = f"[국내 자동{'매도' if sell else '매수'} {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}]"
-    head = f"[국내 {'매도' if sell else '매수'}] {now:%m/%d %H:%M}{' DRY-RUN' if args.dry_run else ''}"
+    head = heading("국내", args.action, now, args.dry_run)
     allowed = KR_SELL_ACCOUNTS if sell else KR_ACCOUNTS
     keys = [k.strip() for k in (args.accounts or ",".join(allowed)).split(",") if k.strip()]
     problem = require_auto_accounts(keys, allowed)
@@ -369,10 +360,15 @@ def main():
                f"{head}\n오류: 실행 허용 시간({start[0]:02d}:{start[1]:02d}~{end[0]:02d}:{end[1]:02d}) 밖이라 건너뜀")
         return
 
+    if sell:
+        saved = state.get("sell_signal") or {}
+        BRIEF.sell_signal(saved.get("symbol", "QQQ"), saved.get("value"), saved.get("day"),
+                          SELL_ARM, SELL_TRIGGER)
     if sell and not state["kr_pending"]:
+        BRIEF.add(None, "→ 매도 신호 없음")
         # 미국 쪽에서 매도 신호가 나지 않았어도 짧게 알립니다(주문 없음).
         notify(f"{title}\n미국 매도 신호 없음 - 국내 매도 대기 없음", args.dry_run, args.kakao,
-               f"{head}\n매도 신호 없음 (대기 없음, 주문 없음)")
+               BRIEF.build(head))
         return
 
     try:
@@ -395,7 +391,7 @@ def main():
                     ok = False
                     report.append(f"오류: {exc}")
                     BRIEF.add(ACCOUNTS[key]["label"], short_err(exc))
-            BRIEF.add(None, "→ 미국 신호로 대기 중이던 매도" + (" 완료" if ok else " 일부 실패(대기 유지)"))
+            BRIEF.add(None, "→ 전량 매도 신호" if ok else "→ 매도 일부 실패 · 대기 유지")
             if ok:
                 report.append("국내 매도 대기를 해제했습니다.")
                 if not args.dry_run:
