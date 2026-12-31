@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c211e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="stockAuto">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://*.ts.net:10000; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>stockAuto · 주식 매매일지</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<link rel="icon" href="./icon-192.png">
+<link rel="stylesheet" href="./app.css">
+<script defer src="./app.js"></script>
+</head>
+<body>
+<header><div class="wrap top"><div class="brand"><img src="./icon-192.png" width="36" height="36" alt="">stockAuto</div><button id="settings">연결 설정</button></div></header>
+<main class="wrap">
+<section id="setup">
+<div class="hero"><small>stockAuto · 모바일</small><h1>내 계좌와 매매일지를<br>한곳에서 확인하세요.</h1>
+<p>앱을 먼저 설치한 뒤 집 PC에 연결하세요.<br>잔고와 매매일지는 집 PC에서 불러옵니다.</p>
+<button id="install">앱 설치 방법</button>
+<div id="guide" hidden><p>아이폰은 Safari의 공유 메뉴에서, 안드로이드는 Chrome의 ⋮ 메뉴에서 ‘홈 화면에 추가’를 선택하세요. 설치한 앱을 열어 서버 주소를 입력하세요.</p></div></div>
+<form id="connect" class="panel"><h2>집 PC 연결</h2>
+<p>휴대폰에서 Tailscale을 켜고 기존 잔고 화면 주소를 붙여 넣으세요.</p>
+<label for="host">서버 주소</label>
+<input type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" id="host" required placeholder="https://내PC.내네트워크.ts.net:10000">
+<button type="submit">연결하기</button>
+<p id="message" role="status"></p>
+<button id="forget" type="button" class="quiet" hidden>이 기기에서 연결 정보 삭제</button>
+</form>
+</section>
+<section id="dashboard" hidden>
+<nav><button data-view="balance">계좌 잔고</button><button data-view="journal">매매일지</button><button data-view="rules">매매 원칙</button></nav>
+<div class="top"><small id="stamp"></small><button class="quiet" id="refresh">새로고침</button></div>
+<div id="content" aria-live="polite"></div>
+</section>
+<noscript>앱을 사용하려면 자바스크립트를 허용하세요.</noscript>
+</main></body></html>

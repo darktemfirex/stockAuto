@@ -161,3 +161,14 @@ Stop-ScheduledTask -TaskName stockAuto-WebServer       # 중지
 Unregister-ScheduledTask -TaskName stockAuto-WebServer -Confirm:$false   # 자동 실행 해제
 ```
 
+
+## GitHub Pages 모바일 앱
+
+[설치 화면](https://darktemfirex.github.io/stockAuto/)은 main 브랜치의 docs 폴더만 배포합니다. 기존 PC 웹 화면과 다른 앱이므로 새 주소에서 홈 화면에 추가하세요. 앱 설치 자체는 집 PC가 꺼져 있어도 가능합니다.
+
+1. 집 PC의 stockAuto 폴더에서 `git pull --ff-only origin main` 실행 후 기존 웹서버만 재시작합니다. 매매 스케줄은 변경하지 않습니다.
+2. Tailscale Serve의 HTTPS 10000 포트와 기존 `STOCKAUTO_ALLOWED_HOSTS`, `STOCKAUTO_ALLOWED_EMAILS` 설정을 사용합니다. 모바일 API는 허용된 Tailscale 신원만 받습니다. 로컬 직접 접속이나 비밀번호 쿠키만으로는 접근할 수 없습니다.
+3. 휴대폰에서 Tailscale을 켜고 설치한 앱의 연결 설정에 기존 Tailscale 잔고 주소를 입력합니다. 브라우저에서 로컬 네트워크 접근을 요청하면 이 앱에 허용하세요. 기기에 서버 주소가 저장되며 연결 설정에서 삭제할 수 있습니다.
+4. 정적 화면만 변경하면 Pages 게시 후 앱을 다시 열면 됩니다. Python API, 자동매매 조건, 종목 등 서버 변경은 집 PC에서 별도로 업데이트해야 합니다.
+
+Pages는 설치 파일만 제공합니다. 앱은 중개 서버 없이 브라우저에서 집 PC로 직접 연결하고, 잔고·일지 응답을 서비스 워커에 캐시하지 않습니다. 주문 실행 API는 없습니다. GitHub Pages의 동일 출처는 저장소 경로를 구분하지 않으므로 같은 계정의 다른 Pages 사이트와 배포 권한도 신뢰할 수 있게 관리하세요. docs 폴더에 개인 설정, 이력, 인증 정보를 넣지 마세요.

@@ -17,6 +17,7 @@ import webbrowser
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from accounts import ACCOUNTS, AUTO_ACCOUNTS, BUY_STAGES, check_account, read_trades
+import mobile_api
 import snapshots
 import trader
 import trader_kr
@@ -957,6 +958,36 @@ def render_journal(rows, query):
 {stats}{blocks}</main></body></html>"""
 
 
+MOBILE_ORIGIN = "https://darktemfirex.github.io"
+MOBILE_ROOT = "/stockauto/api/v1/"
+
+
+def mobile_journal():
+    notes = read_notes()
+    entries = []
+    for row in journal_rows(read_trades()):
+        key = trade_id(row)
+        item = {k: row.get(k) for k in ("time", "account", "side", "name", "symbol", "qty", "price", "ok")}
+        item.update(id=key, currency=row.get("currency", "KRW"), reason=journal_reason(row),
+                    note=notes.get(key, ""), result=row.get("result") if row.get("ok") else "나무 앱에서 접수 확인 필요")
+        entries.append(item)
+    return entries
+
+
+def mobile_rules():
+    signal, us = trader.load_watchlist()
+    kr = trader_kr.load_watchlist()
+    def allocation(symbols, path):
+        weights = trader.load_weights(symbols, path)
+        return {k: round(v / sum(weights.values()) * 100, 2) for k, v in weights.items()}
+    state = trader.load_state()
+    return dict(signal=signal or us[0], us=allocation(us, trader.WATCHLIST),
+                kr=allocation(kr, trader_kr.WATCHLIST), stages=BUY_STAGES, arm=trader.SELL_ARM,
+                trigger=trader.SELL_TRIGGER, armed=state["armed"], pending=state["kr_pending"],
+                usAccounts=AUTO_ACCOUNTS, krBuy=trader_kr.KR_ACCOUNTS, krSell=trader_kr.KR_SELL_ACCOUNTS,
+                usWindows=trader.WINDOWS, krWindows=trader_kr.WINDOWS)
+
+
 class SingleServer(HTTPServer):
     allow_reuse_address = False   # Windows에서 같은 포트에 서버가 여러 개 뜨는 것을 막습니다(이미 실행 중이면 바로 종료)
 
@@ -1039,11 +1070,86 @@ def handler_for(mode, brokers):
             url = journal_url(query)
             self.redirect(url + ("&" if "?" in url else "?") + f"saved={key}#order-{key}")
 
+        def mobile_reply(self, status, data):
+            body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Access-Control-Allow-Origin", MOBILE_ORIGIN)
+            self.send_header("Vary", "Origin")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            if (not self.host_ok() or self.headers.get("Origin") != MOBILE_ORIGIN
+                    or not urlsplit(self.path).path.startswith(MOBILE_ROOT)):
+                self.send_error(403)
+                return
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", MOBILE_ORIGIN)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-StockAuto")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+
+        def mobile_request(self, target):
+            # Only named Tailscale identities. Never accept localhost shortcuts or password cookies here.
+            if self.headers.get("Origin") != MOBILE_ORIGIN or self.headers.get("X-StockAuto") != "1":
+                self.send_error(403)
+                return
+            who, _ = webauth.check_identity(self.headers, self.client_address[0])
+            if not who or who == "local" or who not in webauth.allowed_emails():
+                return self.mobile_reply(403, {"error": "identity"})
+            resource = target.path[len(MOBILE_ROOT):]
+            try:
+                if self.command == "POST":
+                    if resource != "note" or self.headers.get("Content-Type") != "application/json":
+                        return self.mobile_reply(400, {})
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 32768:
+                        return self.mobile_reply(413, {})
+                    form = json.loads(self.rfile.read(length).decode())
+                    if not isinstance(form, dict):
+                        return self.mobile_reply(400, {})
+                    key, note = form.get("id"), form.get("note")
+                    if not isinstance(note, str) or len(note) > NOTE_LIMIT:
+                        return self.mobile_reply(400, {})
+                    if not any(trade_id(r) == key for r in journal_rows(read_trades())):
+                        return self.mobile_reply(404, {})
+                    save_note(key, note.strip())
+                    return self.mobile_reply(200, {"note": note.strip()})
+                if resource == "info":
+                    data = {"accounts": {k: v["label"] for k, v in ACCOUNTS.items()}, "demo": mode == "demo"}
+                elif resource == "journal":
+                    data = mobile_journal()
+                elif resource == "rules":
+                    data = mobile_rules()
+                elif resource == "signal":
+                    current = signal_status(Namuh("live")) if mode != "demo" else None
+                    data = {k: current[k] for k in ("signal", "value", "price", "date")} if current else {}
+                elif resource == "balance":
+                    key = parse_qs(target.query).get("acct", ["all"])[0]
+                    if key != "all" and key not in ACCOUNTS:
+                        return self.mobile_reply(400, {})
+                    view = ({"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS} if mode == "demo"
+                            else all_accounts_view(brokers) if key == "all" else account_view(brokers[key]))
+                    data = mobile_api.balance(view)
+                else:
+                    return self.mobile_reply(404, {})
+                self.mobile_reply(200, data)
+            except (RuntimeError, ValueError, OSError, sqlite3.Error, KeyError, TypeError, IndexError):
+                self.mobile_reply(502, {"error": "unavailable"})
+
         def do_POST(self):
             if not self.host_ok():
                 self.send_error(403)
                 return
             target = urlsplit(self.path)
+            if target.path.startswith(MOBILE_ROOT):
+                return self.mobile_request(target)
             if target.path == JOURNAL_PATH:
                 self.post_note(target)
                 return
@@ -1077,6 +1183,8 @@ def handler_for(mode, brokers):
                 self.send_error(403)
                 return
             target = urlsplit(self.path)
+            if target.path.startswith(MOBILE_ROOT):
+                return self.mobile_request(target)
             if target.path in PWA_FILES:
                 self.send_file(*PWA_FILES[target.path])
                 return
