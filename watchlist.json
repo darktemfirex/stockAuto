@@ -1,5 +1,5 @@
 {
   "signal_symbol": "QQQ",
-  "symbols": ["QLD", "FAI"],
-  "weights": {"QLD": 1, "FAI": 1}
+  "symbols": ["QLD", "TQQQ"],
+  "weights": {"QLD": 7, "TQQQ": 3}
 }

@@ -5,7 +5,7 @@
   python trader.py sell --dry-run  # 주문 없이 판단 결과만 출력
 
 규칙
-- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols(FAI)로 합니다.
+- 신호: watchlist.json의 signal_symbol(QQQ) 일봉 RSI(14). 매매는 symbols에 지정한 종목로 합니다.
 - 매도: 신호 RSI가 80 이상이 되어 고점으로 기록된 뒤 처음 70 이하로 내려오면 보유 종목 전량을 지정가로 매도(매도 뒤 단계매수 기록 초기화).
 - 매수(단계매수): 신호 RSI가 전일 마감 RSI보다 30·20·15 아래로 처음 내려올 때마다 '첫 매수 때 예수금'의 30·30·40%를 지정가로 매수.
   (accounts.py BUY_STAGES, 진행 상태는 buy_state.json. 하루에 여러 기준을 한꺼번에 내려가면 해당 단계 비율을 합산해 매수)
@@ -235,13 +235,13 @@ def place(broker, account, side, symbol, qty, price, key, detail, dry):
         return f"주문 접수 {number_}"
 
 
-def log_trade(key, side, symbol, name, qty, price, value, status, dry):
+def log_trade(key, side, symbol, name, qty, price, value, status, dry, **context):
     if dry or status.startswith("오늘 이미 처리됨"):
         return
     info = ACCOUNTS[key]
     record_trade(account=key, label=info["label"], mode=info["mode"], side=side, symbol=symbol,
                  name=name, qty=qty, price=price, currency="USD", rsi=round(value, 1),
-                 result=status, ok=status.startswith("주문 접수"))
+                 result=status, ok=status.startswith("주문 접수"), **context)
 
 
 # ---------- 계좌별 실행 ----------
@@ -317,7 +317,9 @@ def run_sell(live, broker, key, value, signal, now, force, dry):
         detail = f"[live-us] {symbol} 매도 {qty}주 @ ${price:,.2f}"
         status = place(broker, account, "sell", symbol, qty, price,
                        f"auto-{day}-{key}-sell-{symbol}", detail, dry)
-        log_trade(key, "sell", symbol, q["name"], qty, price, value, status, dry)
+        log_trade(key, "sell", symbol, q["name"], qty, price, value, status, dry,
+                  signal=signal, signal_day=now.strftime("%Y-%m-%d"),
+                  arm=SELL_ARM, trigger=SELL_TRIGGER)
         lines.append(f"{symbol} 매도 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
         BRIEF.add(ACCOUNTS[key]["label"], order_line(symbol, qty, f"${price:,.2f}", status))
     if not dry:
@@ -460,7 +462,8 @@ def run_buy(live, broker, key, symbols, signal, now, force, dry):
             lines.append(str(exc))
             BRIEF.add(label, str(exc))
             break
-        log_trade(key, "buy", symbol, q["name"], qty, price, value, status, dry)
+        log_trade(key, "buy", symbol, q["name"], qty, price, value, status, dry,
+                  signal=signal, previous_rsi=round(prev, 1), stages=names, budget_ratio=pct)
         lines.append(f"{symbol} 매수 {qty}주 @${price:,.2f} ({signal} RSI {value:.1f}) | {status}")
         BRIEF.add(label, order_line(symbol, qty, f"${price:,.2f}", status, names, pct))
         accepted = accepted or status.startswith("주문 접수")

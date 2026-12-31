@@ -11,15 +11,17 @@ import warnings
 import webbrowser
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
-from accounts import ACCOUNTS, AUTO_ACCOUNTS, RULES, check_account, is_buy, is_sell, read_trades, rule_text
+from accounts import ACCOUNTS, AUTO_ACCOUNTS, BUY_STAGES, check_account, read_trades
 import snapshots
 import trader
+import trader_kr
 import webauth
 from stock_auto import LIVE, Namuh, post
 
 KST = timezone(timedelta(hours=9))
 BALANCE_PATH = "/stockauto/balance"
 HISTORY_PATH = "/stockauto/history"
+JOURNAL_PATH = "/stockauto/journal"
 RULES_PATH = "/stockauto/rules"
 LOGIN_PATH = "/stockauto/login"
 LOGOUT_PATH = "/stockauto/logout"
@@ -241,6 +243,7 @@ def account_view(broker):
 
 
 ALL_ACCOUNT_LABEL = "전체계좌 (주계좌 + 퀀트투자용)"
+DEFAULT_BALANCE_ACCOUNT = "all"
 ALL_ACCOUNT_KEYS = ("1", "2")
 
 
@@ -577,7 +580,7 @@ def error_box(message):
     return f'<div class="notice" role="alert"><strong>조회할 수 없습니다</strong><p>{e(message)}</p></div>'
 
 
-def render(mode, view, error, acct="1"):
+def render(mode, view, error, acct=DEFAULT_BALANCE_ACCOUNT):
     acct_options = "".join(
         f'<option value="{key}" {"selected" if key == acct else ""}>{e(info["label"])}</option>'
         for key, info in ACCOUNTS.items())
@@ -667,6 +670,7 @@ def render(mode, view, error, acct="1"):
 <form method="get" action="{BALANCE_PATH}">
 <label>계좌<select name="acct">{acct_options}</select></label>
 <button type="submit">조회</button>
+<a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
 <a class="btn" href="{HISTORY_PATH}">자동매매 이력</a>
 <a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
 {sections}</main></body></html>"""
@@ -677,158 +681,90 @@ def signal_status(live):
     signal, symbols = trader.load_watchlist()
     if not symbols:
         raise RuntimeError("watchlist.json에 매매 종목이 없습니다.")
-    trade = symbols[0]
-    signal = signal or trade
+    signal = signal or symbols[0]
     now = trader.et_now()
-    quote = trader.us_quote(live, trade)
-    sig_quote = quote if signal == trade else trader.us_quote(live, signal)
-    closes = trader.us_closes(live, signal, sig_quote["date"], now.strftime("%Y%m%d")) + [sig_quote["price"]]
-    value = trader.rsi(closes)
-    problem = trader.market_problem(sig_quote, now, False) or trader.market_problem(quote, now, False)
-    sell_state = trader.load_state()
-    if sell_state["armed"]:
-        sell_kind = "sell" if value <= trader.SELL_TRIGGER else "hold"
-    else:
-        sell_kind = "wait"
-    states = {key: "buy" if is_buy(value, key) else sell_kind for key in AUTO_ACCOUNTS}
-    kst = datetime.now(KST)
-    return dict(signal=signal, trade=trade, value=value, states=states, problem=problem, now_et=now, sell_state=sell_state,
-                now_kst=kst, sig_price=sig_quote["price"], trade_price=quote["price"],
-                bid=quote["bid"], ask=quote["ask"], quote_date=sig_quote["date"], quote_time=sig_quote["time"])
+    quote = trader.us_quote(live, signal)
+    closes = trader.us_closes(live, signal, quote["date"], now.strftime("%Y%m%d"))
+    return dict(signal=signal, value=trader.rsi(closes + [quote["price"]]),
+                price=quote["price"], date=quote["date"], now_et=now,
+                now_kst=datetime.now(KST), problem=trader.market_problem(quote, now, False))
 
 
 def status_panel(status, error):
+    state = trader.load_state()
+    armed = "고점 기록 중" if state["armed"] else "고점 도달 전"
+    pending = "전량 매도 대기" if state["kr_pending"] else "대기 주문 없음"
+    items = [("미국 매도 기준", armed, ""), ("국내 매도 상태", pending, "")]
+    note = ""
     if error:
-        return (f'<section class="panel"><h2>현재 신호 상태</h2>'
-                f'<div class="notice" role="alert"><strong>조회할 수 없습니다</strong><p>{e(error)}</p></div></section>')
-    v = status["value"]
-    labels = {"buy": ("매수 신호", "up"), "sell": ("매도 신호", "down"), "hold": ("고점 기록 중", ""), "wait": ("대기", "")}
-    lines = []
-    for key in AUTO_ACCOUNTS:
-        rule, state = RULES[key], status["states"][key]
-        name = ACCOUNTS[key]["label"]
-        if state == "buy":
-            lines.append(f'{name}: RSI {v:.1f} ≤ {rule["buy_max"]:.0f} → 매수 시각(마감 30분 전)에 {e(status["trade"])}를 예수금 {trader.BUDGET_RATIO * 100:.0f}%로 매수합니다.')
-        elif state == "sell":
-            lines.append(f'{name}: 고점({trader.SELL_ARM:.0f} 돌파) 기록 후 RSI {v:.1f} ≤ {trader.SELL_TRIGGER:.0f} → 매도 시각(개장 30분 후)에 미국 보유 종목을 전량 매도하고, 국내 보유 종목은 다음 한국장에서 전량 매도합니다.')
-        elif state == "hold":
-            lines.append(f'{name}: 고점 기록 중(최고 {status["sell_state"].get("peak")}) · RSI가 {trader.SELL_TRIGGER:.0f} 이하로 처음 내려오면 보유 전량을 매도합니다. 현재 {v:.1f}.')
+        note = f'<p role="alert">시세 조회 실패 · {e(error)}</p>'
+    elif status:
+        items[:0] = [
+            (f'{e(status["signal"])} RSI({trader.RSI_PERIOD})', f'{status["value"]:.1f}', ""),
+            (f'{e(status["signal"])} 최근 가격', usd(status["price"]), ""),
+        ]
+        note = (f'<p>조회 {status["now_kst"]:%m/%d %H:%M} KST · 미국 시세일 {e(status["date"])}'
+                f' · {"장외 또는 지연 시세" if status["problem"] else "장중 시세"}</p>'
+                '<p>최근 시세로 계산한 참고값입니다. 주문은 시장별 실행 시각에 판단합니다.</p>')
+    return (f'<section class="panel"><h2>신호와 매도 대기 현황</h2>{note}{card_grid(items)}'
+            f'<a class="btn" href="{RULES_PATH}">새로고침</a></section>')
+
+
+def market_rules(domestic):
+    module = trader_kr if domestic else trader
+    names = {"305050": "ACE 코스피", "122630": "KODEX 레버리지", "494310": "KODEX 반도체레버리지"}
+    try:
+        if domestic:
+            signal, symbols = "QQQ", module.load_watchlist()
         else:
-            lines.append(f'{name}: 매수 구간({rule["buy_max"]:.0f} 이하)이 아니고 고점({trader.SELL_ARM:.0f} 돌파) 기록도 없어 주문하지 않습니다. '
-                         f'매수까지 {v - rule["buy_max"]:.1f}, 고점 기록까지 {trader.SELL_ARM - v:.1f} 남았습니다.')
-    detail = "<br>".join(lines)
-    et = status["now_et"]
-    minutes = et.hour * 60 + et.minute
-    problem = (status["problem"] or "").replace(". 주문하지 않았습니다", "")
-    if et.weekday() >= 5:
-        market, closed = "주말 — 미국장 휴장", True
-    elif minutes < trader.SESSION[0]:
-        market, closed = "개장 전 (09:30 ET 개장)", True
-    elif minutes > trader.SESSION[1]:
-        market, closed = "마감 후 (16:00 ET 마감)", True
-    elif problem:
-        market, closed = problem, True
+            signal, symbols = module.load_watchlist()
+            signal = signal or (symbols[0] if symbols else "—")
+        weights = trader.load_weights(symbols, module.WATCHLIST)
+        total = sum(weights.values())
+        rows = []
+        for code in symbols:
+            label = f"{names[code]} ({code})" if code in names else code
+            pct = weights[code] / total
+            rows.append(f'<li><span>{e(label)}</span><b>{pct:.0%}</b>'
+                        f'<meter min="0" max="1" value="{pct}" aria-label="{e(label)} 매수 비중"></meter></li>')
+        allocation = '<ul class="allocation">' + "".join(rows) + '</ul>' if rows else '<p>매수 종목 없음</p>'
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+        signal, allocation = "—", '<p role="alert">종목과 비중 설정을 확인하세요.</p>'
+
+    def accounts(keys):
+        return " · ".join(ACCOUNTS[k]["label"] for k in keys)
+
+    def window(side):
+        return "–".join(f"{h:02d}:{m:02d}" for h, m in module.WINDOWS[side])
+
+    if domestic:
+        title, zone = "국내장", "한국시간 KST"
+        buy, sell = "15:20", "09:30"
+        buyers, sellers = trader_kr.KR_ACCOUNTS, trader_kr.KR_SELL_ACCOUNTS
+        basis = f"{signal} 미국장 최근 두 거래일의 종가 RSI 비교"
+        order = "원화 예수금 기준 · 매수와 매도 모두 현재가 지정가"
+        exit_rule = "미국 매도 신호로 국내 매도가 대기 중이면 다음 국내 거래일에 전량 매도"
     else:
-        market, closed = "정규장 진행 중", False
-    note = ("" if not closed else
-            '<div class="section-note" style="padding:12px 0 0">지금은 미국 정규장이 아니라서 마지막 시세(시간외 포함)로 계산한 참고값입니다. '
-            '실제 판단은 실행 시각(장중)의 값으로 합니다.</div>')
-    cards = card_grid((
-        (f'{e(status["signal"])} RSI({trader.RSI_PERIOD})', f"{v:.1f}", ""),
-        *((f'{e(ACCOUNTS[key]["label"])} 신호', labels[status["states"][key]][0], labels[status["states"][key]][1])
-          for key in AUTO_ACCOUNTS),
-        (f'{e(status["signal"])} 현재가', usd(status["sig_price"]), ""),
-        (f'{e(status["trade"])} 현재가' + ('' if closed else ' · 호가'),
-         usd(status["trade_price"]) + ('' if closed else f' · {usd(status["bid"])}/{usd(status["ask"])}'), ""),
-        ("시장 상태", market, ""),
-        ("기준 시각", f'{status["now_kst"]:%m/%d %H:%M} KST · {status["now_et"]:%H:%M} ET', ""),
-    ))
-    return (f'<section class="panel"><h2>현재 신호 상태</h2><p>{detail}</p>{cards}{note}'
-            f'<div style="margin-top:14px"><a class="btn" href="{RULES_PATH}">새로고침</a></div></section>')
+        title, zone = "미국장", "미국 동부시간 ET"
+        buy, sell = "15:30", "10:00"
+        buyers = sellers = AUTO_ACCOUNTS
+        basis = f"{signal} 전일 종가 RSI와 장중 RSI 비교"
+        order = (f"달러 예수금 기준 · 매수는 매도 1호가, 매도는 매수 1호가 지정가. "
+                 f"호가가 현재가에서 {trader.MAX_SPREAD:.0%} 넘게 벗어나면 현재가 적용")
+        exit_rule = f"{signal} 직전 마감 RSI로 판단해 미국 보유분 전량 매도 후 국내 매도 대기 등록"
+    details = [
+        (f"매수 {buy}", accounts(buyers)), ("매수 판단", basis),
+        (f"매도 {sell}", accounts(sellers)), ("매도 판단", exit_rule),
+        ("주문 방식", order), ("실행 허용 시간", f"매수 {window('buy')} · 매도 {window('sell')}"),
+    ]
+    fields = "".join(f"<dt>{e(k)}</dt><dd>{e(v)}</dd>" for k, v in details)
+    return (f'<section class="panel"><h2>{title}</h2><p>{zone}</p><strong>매수 예산 배분</strong>'
+            f'{allocation}<dl>{fields}</dl></section>')
 
 
 def render_rules(status=None, status_error=None):
-    """자동매매 원칙 도식. 값은 trader.py 설정에서 읽어 규칙과 항상 일치하게 보여줍니다."""
-    try:
-        signal, symbols = trader.load_watchlist()
-    except (OSError, ValueError, RuntimeError):
-        signal, symbols = None, []
-    signal = signal or (symbols[0] if symbols else "—")
-    try:
-        _w = trader.load_weights(symbols) if symbols else {}
-        _total = sum(_w.values()) or 1
-        trade = " · ".join(f"{s} {_w[s] / _total * 100:.0f}%" for s in symbols) or "—"
-    except (OSError, ValueError, RuntimeError):
-        trade = ", ".join(symbols) or "—"
-    buy_max, sell_min, sell_trigger = RULES["2"]["buy_max"], trader.SELL_ARM, trader.SELL_TRIGGER
-    ratio = f"{trader.BUDGET_RATIO * 100:.0f}%"
-    sw, ew = trader.WINDOWS["sell"], trader.WINDOWS["buy"]
-    labels = ", ".join(ACCOUNTS[k]["label"] for k, v in ACCOUNTS.items() if v["auto"])
-    skipped = ", ".join(v["label"] for v in ACCOUNTS.values() if not v["auto"])
-
-    def box(x, y, w, h, cls, lines, tcls=""):
-        rows = "".join(
-            f'<text x="{x + w / 2}" y="{y + 25 + i * 20}" text-anchor="middle" '
-            f'class="{"t" if i == 0 else "s"} {tcls if i == 0 else ""}">{e(line)}</text>'
-            for i, line in enumerate(lines))
-        return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" class="{cls}"/>{rows}'
-
-    def arrow(x1, y1, x2, y2):
-        head = f'{x2 - 6},{y2 - 9} {x2 + 6},{y2 - 9} {x2},{y2}'
-        return f'<path d="M{x1} {y1} L{x2} {y2 - 6}" class="line"/><polygon points="{head}" class="head"/>'
-
-    def diamond(cx, cy, cls, text, sub):
-        pts = f"{cx - 170},{cy} {cx},{cy - 62} {cx + 170},{cy} {cx},{cy + 62}"
-        return (f'<polygon points="{pts}" class="{cls}"/>'
-                f'<text x="{cx}" y="{cy - 2}" text-anchor="middle" class="t">{e(text)}</text>'
-                f'<text x="{cx}" y="{cy + 18}" text-anchor="middle" class="s">{e(sub)}</text>')
-
-    svg = (
-        '<svg viewBox="0 0 960 500" role="img" aria-label="RSI 자동매매 매수·매도 흐름도" xmlns="http://www.w3.org/2000/svg">'
-        + box(300, 8, 360, 66, "sig-box", [f"① 신호 종목  {signal}", f"일봉 RSI({trader.RSI_PERIOD}) · 마지막 봉은 실행 시점 현재가"])
-        + '<path d="M480 74 L480 100 M240 100 L720 100" class="line"/>'
-        + arrow(240, 100, 240, 124) + arrow(720, 100, 720, 124)
-        # 매도 (왼쪽)
-        + box(60, 124, 360, 70, "s-box", ["② 매도 감시 · 개장 30분 후", "10:00 ET = 한국 00:00(동절기) / 23:00(서머타임)"], "s-txt")
-        + arrow(240, 194, 240, 226)
-        + diamond(240, 290, "n-box", f"{sell_min:.0f} 돌파 후 첫 {sell_trigger:.0f} 이하 ?", f"{signal} RSI · 고점 기록 뒤 첫 하락 시")
-        + arrow(240, 352, 300, 396) + '<text x="285" y="380" class="lbl s-txt">예</text>'
-        + box(190, 396, 230, 84, "s-box", ["보유 종목 전체 전량 매도", "지정가 = 매수 1호가", "(미국 즉시 · 국내는 다음 한국장)"], "s-txt")
-        + '<path d="M150 322 L110 396" class="line"/><polygon points="104,388 116,390 110,400" class="head"/>'
-        + '<text x="100" y="364" class="lbl">아니오</text>'
-        + box(60, 396, 100, 84, "n-box", ["유지", "주문 없음"])
-        # 매수 (오른쪽)
-        + box(540, 124, 360, 70, "b-box", ["③ 매수 감시 · 마감 30분 전", "15:30 ET = 한국 05:30(동절기) / 04:30(서머타임)"], "b-txt")
-        + arrow(720, 194, 720, 226)
-        + diamond(720, 290, "n-box", f"{signal} RSI ≤ {buy_max:.0f} ?", "달러 예수금이 있으면")
-        + arrow(720, 352, 660, 396) + '<text x="675" y="380" class="lbl b-txt">예</text>'
-        + box(540, 396, 230, 84, "b-box", [f"{trade} 매수 (예수금 {ratio})", "지정가 = 매도 1호가", "(매수가능수량 이내)"], "b-txt")
-        + '<path d="M810 322 L850 396" class="line"/><polygon points="856,388 844,390 850,400" class="head"/>'
-        + '<text x="826" y="364" class="lbl">아니오</text>'
-        + box(780, 396, 100, 84, "n-box", ["대기", "주문 없음"])
-        + '</svg>')
-
-    gate = [
-        ("휴장·조기 폐장", "신호·매매 종목의 시세가 정규장 중이 아니면 주문하지 않고 \"폐장\" 알림만 보냅니다."),
-        ("중복 주문 방지", "같은 날·계좌·종목·방향의 주문은 한 번만 냅니다."),
-        ("지정가 보정", f"호가가 현재가에서 {trader.MAX_SPREAD * 100:.0f}% 넘게 벗어나면 현재가로 주문합니다."),
-        ("대상 계좌 제한", f"자동 주문은 {labels}만 합니다." + (f" {skipped}는 조회만 합니다." if skipped else "") + " 매도는 두 계좌 모두 같은 기준입니다."),
-        ("결과 알림·기록", "카카오톡으로 결과를 보내고, 주문은 자동매매 이력에 남깁니다."),
-        ("서머타임 자동", "미국 동부시간으로 판단해 동절기·서머타임 시각을 자동으로 맞춥니다."),
-    ]
-    gates = "".join(f'<div class="item"><strong>{e(a)}</strong><span>{e(b)}</span></div>' for a, b in gate)
-    settings = (
-        ("신호 종목 (RSI 계산)", signal), ("매매 종목", trade),
-        ("매수 조건 (두 계좌 공통)", f"RSI({trader.RSI_PERIOD}) ≤ {buy_max:.0f}"), ("매도 조건", f"RSI ≥ {sell_min:.0f} 고점 기록 후 첫 ≤ {sell_trigger:.0f} (두 계좌 공통)"),
-        ("매수 규모", f"달러 예수금의 {ratio}"), ("매도 규모", "두 계좌 보유 종목(미국·국내) 전체, 매도가능수량 전량"),
-        ("매도 실행 구간 (ET)", f"{sw[0][0]:02d}:{sw[0][1]:02d}~{sw[1][0]:02d}:{sw[1][1]:02d}"),
-        ("매수 실행 구간 (ET)", f"{ew[0][0]:02d}:{ew[0][1]:02d}~{ew[1][0]:02d}:{ew[1][1]:02d}"),
-    )
-    kv = "".join(f"<div><small>{e(a)}</small><b>{e(b)}</b></div>" for a, b in settings)
-    marker = ("" if not status else
-              f'<div class="marker" style="left:{min(max(status["value"], 0), 100):.1f}%"><i></i>'
-              f'<b>현재 {status["value"]:.1f}</b></div>')
-    live_panel = status_panel(status, status_error) if (status or status_error) else ""
+    stages = "".join(f'<div><small>{i}단계 · RSI {t:g} 이하로 하락</small><b>기준 예수금의 {pct:.0%}</b></div>'
+                     for i, (t, pct) in enumerate(BUY_STAGES, 1))
     return f"""<!doctype html>
 <html lang="ko" data-theme="{VIEW['theme']}">
 <head>
@@ -836,20 +772,123 @@ def render_rules(status=None, status_error=None):
 <title>자동매매 원칙 | stockAuto</title>
 <style>
 {STYLE}
+.markets {{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px;margin-bottom:22px}}
+.markets .panel {{margin:0;min-width:0}}
+.allocation {{list-style:none;padding:0;margin:12px 0 18px}}
+.allocation li {{display:grid;grid-template-columns:1fr auto;gap:3px 12px;margin-bottom:10px}}
+.allocation meter {{grid-column:1/-1;width:100%;height:12px}}
+.markets dl {{margin:0;border-top:1px solid var(--line)}}
+.markets dt {{color:var(--muted);font-size:13px;margin-top:12px}}
+.markets dd {{margin:2px 0;word-break:keep-all}}
 </style></head>
 <body>
 <header><div class="top"><span class="brand">stockAuto</span><span class="right"><span class="env">자동매매 원칙 · 조회 전용</span>{theme_link()}{logout_link()}</span></div></header>
-<main class="rules"><h1>자동매매 원칙</h1><p class="subtitle">{e(signal)}의 RSI로 신호를 판단하고 {e(trade)}를 매매하는 규칙입니다.</p>
+<main class="rules"><h1>자동매매 원칙</h1><p class="subtitle">미국장과 국내장 모두 일봉 RSI({trader.RSI_PERIOD})를 기준으로 단계별 매수와 전량 매도를 판단합니다.</p>
 <form method="get" action="{BALANCE_PATH}" style="margin-bottom:22px">
-<a class="btn" href="{BALANCE_PATH}">계좌 잔액·현황</a><a class="btn" href="{HISTORY_PATH}">자동매매 이력</a></form>
-<section class="panel"><h2>매매 흐름도</h2><p>하루 두 번, 미국장 시간에 맞춰 같은 신호(RSI)로 매도와 매수를 각각 판단합니다.</p>
-<div class="diagram" role="region" aria-label="매매 흐름도" tabindex="0">{svg}</div></section>
-{live_panel}<section class="panel"><h2>RSI 구간</h2><p>{e(signal)} 일봉 RSI({trader.RSI_PERIOD}) 값에 따른 동작입니다.</p>
-<div class="barwrap"><div class="bar"><span class="z1" style="flex-grow:{buy_max:.0f}">매수 ≤ {buy_max:.0f}</span><span class="z2" style="flex-grow:{sell_min - buy_max:.0f}">대기</span><span class="z3" style="flex-grow:{100 - sell_min:.0f}">고점 기록 ≥ {sell_min:.0f}</span></div>{marker}</div>
-<div class="scale"><span style="left:0">0</span><span style="left:{buy_max:.0f}%">{buy_max:.0f}</span><span style="left:{sell_min:.0f}%">{sell_min:.0f}</span><span style="left:100%">100</span></div></section>
-<section class="panel"><h2>현재 설정</h2><p>trader.py와 watchlist.json의 값을 그대로 보여줍니다.</p><div class="kv">{kv}</div></section>
-<section class="panel"><h2>안전장치와 공통 규칙</h2><div class="grid2">{gates}</div></section>
+<a class="btn" href="{BALANCE_PATH}">계좌 잔액·현황</a><a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
+<a class="btn" href="{HISTORY_PATH}">자동매매 이력</a></form>
+<div class="markets">{market_rules(False)}{market_rules(True)}</div>
+<section class="panel"><h2>단계별 매수</h2>
+<p>직전 RSI가 기준보다 높고 이번 RSI가 기준 이하이면 해당 단계를 실행합니다. 시장과 계좌별로 이미 매수한 단계는 전량 매도 후 초기화될 때까지 건너뜁니다.</p>
+<div class="kv">{stages}</div>
+<p>첫 매수 때의 예수금을 기준으로 계산합니다. 한 번에 여러 단계를 통과하면 비율을 합산하고, 현재 예수금 안에서 종목별 비중에 따라 정수 단위로 주문합니다.</p></section>
+<section class="panel"><h2>전량 매도</h2>
+<p>미국 신호 종목의 마감 RSI가 {trader.SELL_ARM:g} 이상이면 고점을 기록합니다. 이후 처음 {trader.SELL_TRIGGER:g} 이하로 내려오면 미국장부터 매도하고 다음 국내장으로 이어집니다.</p>
+두 계좌에서 각 시장의 모든 보유 종목을 매도 가능 수량만큼 주문합니다. 현재 매수 목록에서 빠진 종목도 포함합니다.</section>
+{status_panel(status, status_error)}
+<section class="panel"><h2>주문과 알림</h2><p>각 시장의 거래일과 실행 시간을 확인합니다. 미국장은 서머타임에 따라 한국 기준 실행 시각이 달라집니다.</p>
+같은 날 같은 계좌·종목·방향의 중복 주문을 차단합니다. 주문 요청은 자동 재전송하지 않습니다. 결과는 카카오톡과 자동매매 이력에서 확인할 수 있습니다.</section>
 </main></body></html>"""
+
+
+def journal_reason(row):
+    value = row.get("rsi")
+    if row["side"] == "sell" and row.get("currency") != "USD" and not row.get("signal") and value == 0:
+        value = None  # 이전 국내 매도 기록은 RSI 대신 0을 저장했습니다.
+    signal = f'{row.get("signal") or ""} RSI'.strip()
+    reading = f"{value:.1f}" if value is not None else "기록 없음"
+    if row.get("stages"):
+        return (f'{signal} {row["previous_rsi"]:.1f} → {reading} · {row["stages"]} 하향 돌파'
+                f' · 기준 예수금의 {row["budget_ratio"]:.0%} 배분')
+    if row.get("signal_day") and row.get("arm") is not None:
+        return (f'{row["signal_day"]} 미국장 판단 · {signal} {reading} · '
+                f'{row["arm"]:g} 이상 기록 후 {row["trigger"]:g} 이하로 하락')
+    return f"{signal} {reading} · 상세 신호 기록 없음"
+
+
+def render_journal(rows, query):
+    """주문 이력을 날짜별로 묶습니다. 조회하거나 새로고침할 때 주문 기록을 추가하지 않습니다."""
+    rows = [r for r in rows if isinstance(r, dict) and r.get("account") in ACCOUNTS
+            and r.get("side") in ("buy", "sell") and r.get("time") and r.get("mode") != "mock"]
+    months = sorted({r["time"][:7] for r in rows}, reverse=True)
+    filters = [
+        ("month", "기간", {m: m for m in months}, lambda r: r["time"][:7]),
+        ("acct", "계좌", {k: v["label"] for k, v in ACCOUNTS.items()}, lambda r: r["account"]),
+        ("market", "시장", {"USD": "미국", "KRW": "국내"}, lambda r: r.get("currency", "KRW")),
+        ("side", "구분", {"buy": "매수", "sell": "매도"}, lambda r: r["side"]),
+    ]
+    controls = []
+    for key, title, choices, field in filters:
+        selected = query.get(key, [""])[0]
+        if selected in choices:
+            rows = [r for r in rows if field(r) == selected]
+        options = "".join(f'<option value="{e(k)}" {"selected" if k == selected else ""}>{e(v)}</option>'
+                          for k, v in choices.items())
+        controls.append(f'<label>{title}<select name="{key}"><option value="">전체</option>{options}</select></label>')
+
+    days = {}
+    counts = {"buy": 0, "sell": 0}
+    totals = {"buy": {"KRW": 0, "USD": 0}, "sell": {"KRW": 0, "USD": 0}}
+    for row in rows:
+        us = row.get("currency") == "USD"
+        money = usd if us else won
+        side = row["side"]
+        amount = row["price"] * row["qty"]
+        if row.get("ok"):
+            counts[side] += 1
+            totals[side]["USD" if us else "KRW"] += amount
+        symbol = row.get("symbol", "")
+        name = row.get("name") or symbol
+        code = f" · {symbol}" if name != symbol else ""
+        entry = f"""<article class="entry">
+<div><span class="side {side}">{"매수" if side == "buy" else "매도"}</span>
+<strong>{e(name)}{e(code)}</strong></div>
+<div class="amount"><strong>{money(amount)}</strong><small>{number(row["qty"])}주 × {money(row["price"])}</small></div>
+<small>{e(row["time"][11:])} · {"미국" if us else "국내"} · {e(row.get("label") or ACCOUNTS[row["account"]]["label"])}</small>
+<div class="reason">{e(journal_reason(row))}</div>
+<details><summary class="tag {"ok" if row.get("ok") else "fail"}">{"주문 접수" if row.get("ok") else "접수 확인 필요"} ▾</summary>
+<small>{e(row.get("result"))}</small></details></article>"""
+        days.setdefault(row["time"][:10], []).append(entry)
+    blocks = "".join(f'<section><div class="result-title"><h2>{e(day)}</h2>'
+                     f'<span class="count">{len(days[day])}건</span></div>{"".join(days[day])}</section>'
+                     for day in sorted(days, reverse=True))
+    if not blocks:
+        blocks = '<section class="empty">표시할 주문이 없습니다. 자동매매 주문이 발생하면 여기에 기록됩니다.</section>'
+    stats = card_grid([
+        (f'{title} 접수 · {counts[side]}건', f'{won(totals[side]["KRW"])} · {usd(totals[side]["USD"])}', "")
+        for side, title in (("buy", "매수"), ("sell", "매도"))
+    ] + [("접수 확인 필요", f"{len(rows) - sum(counts.values())}건", "")])
+    return f"""<!doctype html>
+<html lang="ko" data-theme="{VIEW['theme']}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">{pwa_head()}
+<title>주식 매매일지 | stockAuto</title><style>{STYLE}
+.entry {{display:grid;grid-template-columns:1fr auto;gap:6px 16px;border-top:1px solid var(--line);padding:18px 20px;overflow-wrap:anywhere}}
+.entry .amount {{grid-column:2;grid-row:1/3;text-align:right;font-variant-numeric:tabular-nums}}
+.entry .reason,.entry details {{grid-column:1/-1}}
+.entry .reason {{font-size:14px;margin:4px 0}}
+.entry summary {{cursor:pointer;list-style:none}}
+.entry details small {{margin-top:6px}}
+.journal .cards {{padding:0 0 20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr))}}
+.journal .card strong {{overflow-wrap:anywhere}}
+@media(max-width:480px) {{.entry {{grid-template-columns:1fr;padding:14px}} .entry .amount {{grid-area:3/1;text-align:left}} .entry .amount small {{display:inline;margin-left:10px}}}}
+</style></head><body>
+<header><div class="top"><span class="brand">stockAuto</span><span class="right">{theme_link()}{logout_link()}</span></div></header>
+<main class="journal"><h1>주식 매매일지</h1>
+<p class="subtitle">자동매매 주문을 한국시간 기준으로 기록합니다. 합계는 접수된 주문의 지정가 기준이며 실제 체결 내역은 나무 앱에서 확인하세요.</p>
+<form action="{JOURNAL_PATH}" method="get">{"".join(controls)}<button type="submit">조회</button>
+<a class="btn" href="{JOURNAL_PATH}">초기화</a><a class="btn" href="{BALANCE_PATH}">잔고</a>
+<a class="btn" href="{HISTORY_PATH}">자동매매 이력</a><a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
+{stats}{blocks}</main></body></html>"""
 
 
 def render_history(rows, acct):
@@ -890,6 +929,7 @@ def render_history(rows, acct):
 <label>계좌<select name="acct">{options}</select></label>
 <button type="submit">조회</button>
 <a class="btn" href="{BALANCE_PATH}">계좌 잔액·현황</a>
+<a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
 <a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
 <section aria-labelledby="result"><div class="result-title"><h2 id="result">이력</h2><span class="count">{len(rows):,}건</span></div>
 {content}</section></main></body></html>"""
@@ -980,7 +1020,7 @@ def handler_for(mode, brokers):
             if target.path in PWA_FILES:
                 self.send_file(*PWA_FILES[target.path])
                 return
-            if target.path not in ("/", "/stockauto/orders", BALANCE_PATH, HISTORY_PATH, RULES_PATH, LOGIN_PATH, LOGOUT_PATH):
+            if target.path not in ("/", "/stockauto/orders", BALANCE_PATH, HISTORY_PATH, JOURNAL_PATH, RULES_PATH, LOGIN_PATH, LOGOUT_PATH):
                 self.send_error(404)
                 return
             if target.path in ("/", "/stockauto/orders"):  # 이전 주소(즐겨찾기)는 잔액 화면으로
@@ -1032,15 +1072,18 @@ def handler_for(mode, brokers):
                         status_error = str(exc)
                 self.respond(200, render_rules(status, status_error))
                 return
+            if target.path == JOURNAL_PATH:
+                self.respond(200, render_journal(read_trades(), query))
+                return
             if target.path == HISTORY_PATH:
                 acct = query.get("acct", ["0"])[0]
                 rows = [r for r in read_trades() if r.get("account") in ACCOUNTS
                         and (acct in ("0", "") or r.get("account") == acct)]
                 self.respond(200, render_history(rows, acct))
                 return
-            acct = query.get("acct", ["1"])[0]
+            acct = query.get("acct", [DEFAULT_BALANCE_ACCOUNT])[0]
             if acct != "all" and acct not in ACCOUNTS:
-                acct = "1"
+                acct = DEFAULT_BALANCE_ACCOUNT
             data, error, http_status = None, None, 200
             try:
                 data = ({"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS} if mode == "demo"

@@ -163,16 +163,17 @@ def place(broker, mode, account, side, symbol, qty, price, key, detail, dry):
 
 
 # ---------- 계좌별 실행 ----------
-def log_trade(key, side, symbol, name, qty, price, value, status, dry):
+def log_trade(key, side, symbol, name, qty, price, value, status, dry, **context):
     if dry or status.startswith("오늘 이미 처리됨"):
         return
     info = ACCOUNTS[key]
     record_trade(account=key, label=info["label"], mode=info["mode"], side=side,
-                 symbol=symbol, name=name, qty=qty, price=price, rsi=round(value, 1),
-                 result=status, ok=status.startswith("주문 접수"))
+                 symbol=symbol, name=name, qty=qty, price=price, currency="KRW",
+                 rsi=round(value, 1) if value is not None else None,
+                 result=status, ok=status.startswith("주문 접수"), **context)
 
 
-def run_sell(live, broker, key, today, dry):
+def run_sell(live, broker, key, today, dry, sell_signal=None):
     """계좌의 국내 보유 종목 전체를 현재가 지정가로 전량 매도합니다."""
     info = ACCOUNTS[key]
     account = check_account(post, LIVE, broker.auth(), key)
@@ -195,7 +196,10 @@ def run_sell(live, broker, key, today, dry):
         detail = f"[{info['mode']}] {symbol} 매도 {qty}주 @ {price:,}원"
         status = place(broker, info["mode"], account, "sell", symbol, qty, price,
                        f"auto-{today}-{key}-sell-{symbol}", detail, dry)
-        log_trade(key, "sell", symbol, name, qty, price, 0.0, status, dry)
+        saved = sell_signal or {}
+        log_trade(key, "sell", symbol, name, qty, price, saved.get("value"), status, dry,
+                  signal=saved.get("symbol"), signal_day=saved.get("day"),
+                  arm=SELL_ARM, trigger=SELL_TRIGGER)
         lines.append(f"{name} 매도 {qty}주 @{price:,} | {status}")
         BRIEF.add(info["label"], order_line(name, qty, f"{price:,}원", status))
     if not dry:
@@ -281,7 +285,8 @@ def run_buy(live, broker, key, symbols, today, dry, signal="QQQ"):
             lines.append(str(exc))
             BRIEF.add(info["label"], str(exc))
             break
-        log_trade(key, "buy", symbol, name, qty, price, value, status, dry)
+        log_trade(key, "buy", symbol, name, qty, price, value, status, dry,
+                  signal=signal, previous_rsi=round(prev, 1), stages=names, budget_ratio=pct)
         lines.append(f"{name} RSI {value:.1f} → 매수 {qty}주 @{price:,} | {status}")
         BRIEF.add(info["label"], order_line(name, qty, f"{price:,}원", status, names, pct))
         accepted = accepted or status.startswith("주문 접수")
@@ -381,7 +386,7 @@ def main():
             for key in keys:
                 report.append(f"■ {ACCOUNTS[key]['label']}")
                 try:
-                    report.extend(run_sell(live, live, key, today, args.dry_run))
+                    report.extend(run_sell(live, live, key, today, args.dry_run, state.get("sell_signal")))
                 except MarketClosed as exc:
                     ok = False
                     report.append(str(exc))
