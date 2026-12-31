@@ -2,6 +2,48 @@
 
 Python 3.10 이상에서 동작하는 국내주식 KRX 현금 지정가 주문 프로그램입니다. 직접 주문하거나 현재가가 지정한 조건에 도달했을 때 한 번 주문할 수 있습니다. 기존 전략을 확인할 수 없어 매매 방향, 종목, 수량, 지정가 및 발동 조건을 명령에서 지정합니다.
 
+## 프로그램 구조도
+
+### 실행 구조
+
+[모바일 앱](https://darktemfirex.github.io/stockAuto/)은 GitHub Pages에서 설치합니다. 잔고와 매매일지는 Tailscale을 통해 집 PC에 직접 요청합니다. 휴대폰 앱을 닫아도 집 PC의 예약 작업은 독립적으로 실행됩니다.
+
+```mermaid
+flowchart TD
+    Pages["GitHub Pages"] -->|앱 설치 및 화면 업데이트| Phone["모바일 앱"]
+    Phone <-->|Tailscale HTTPS · 포트 10000| Auth
+
+    subgraph Home["집 PC"]
+        Auth["Tailscale 계정 확인 · webauth.py"] <--> Web["웹서버와 모바일 API<br/>stock_web.py · mobile_api.py"]
+        Scheduler["Windows 작업 스케줄러"] -->|시장별 예약 실행| Jobs["자동매매 · QQQ RSI 판단<br/>미국 trader.py · 국내 trader_kr.py"]
+        Web <-->|의견 작성 및 조회| Notes[("journal_notes.sqlite3")]
+        Jobs -->|주문 결과 기록| Journal[("trade_history.jsonl")]
+        Journal -->|매매일지 조회| Web
+        Jobs <-->|단계 및 대기 상태 갱신| State[("매수 단계 · 매도 신호")]
+        State -->|신호 상태 조회| Web
+        Web <-->|잔고 및 시세 조회| Broker["공통 증권 API · stock_auto.py<br/>인증 및 호출 간격 관리"]
+        Jobs <-->|시세 조회 및 주문| Broker
+    end
+
+    Broker <-->|조회 및 주문 접수| NH["나무증권 API"]
+    Jobs -->|매매 신호 · 주문 결과 · 오류| Kakao["카카오톡 알림"]
+```
+
+### 배포 경로
+
+```mermaid
+flowchart TD
+    Dev["개발 PC · 수정 및 테스트"] -->|git push| Main["GitHub · stockAuto main"]
+    Main -->|docs 폴더 자동 게시| Pages["GitHub Pages"]
+    Pages -->|앱 다시 열기| Phone["휴대폰 · 최신 화면"]
+    Main -->|집 PC에서 수동 업데이트| Pull["git pull --ff-only origin main"]
+    Pull -->|웹서버 재시작| Server["집 PC · 최신 웹 API"]
+    Pull -->|다음 예약 실행| Trading["집 PC · 최신 매매 전략과 종목 비중"]
+    Phone <-->|Tailscale| Server
+```
+
+화면만 변경했다면 Pages 게시가 끝난 뒤 앱을 다시 엽니다. 서버 API나 매매 설정을 변경했다면 집 PC에서도 최신 소스를 받아야 합니다. [모바일 앱 설치와 연결 방법](#github-pages-모바일-앱)을 참고하세요.
+
 ## 실행 예시
 
 PowerShell에서 이 폴더를 열고 실행합니다.
