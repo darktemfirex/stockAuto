@@ -1,4 +1,6 @@
 import tempfile
+from io import BytesIO
+from urllib.parse import urlencode
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,6 +15,47 @@ class JournalTests(unittest.TestCase):
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent))
         self.enterContext(patch.object(accounts, "HISTORY", Path(folder) / "trades.jsonl"))
+        self.enterContext(patch.object(web, "NOTE_DB", Path(folder) / "notes.sqlite3"))
+
+    def post(self, key, note, token=None, signed_in=True):
+        data = urlencode(dict(trade=key, note=note, token=token or web.NOTE_TOKEN)).encode()
+        handler = web.handler_for("live", {})
+        req = handler.__new__(handler)
+        req.path = web.JOURNAL_PATH + "?acct=1&market=USD"
+        req.headers = {"Content-Length": str(len(data))}
+        req.client_address = ("127.0.0.1", 0)
+        req.rfile = BytesIO(data)
+        req.host_ok, req.redirect, req.send_error = Mock(return_value=True), Mock(), Mock()
+        with patch.object(web.webauth, "identity_enabled", return_value=True), patch.object(
+                web.webauth, "check_identity", return_value=("local" if signed_in else None, None)), patch.object(
+                web.webauth, "password_mode", return_value=False):
+            req.do_POST()
+        return req
+
+    def test_opinion_lifecycle(self):
+        for key in ("1", "2"):
+            trader.log_trade(key, "buy", "QLD", "QLD", 2, 41, 29, "주문 접수 123", False)
+        original = accounts.HISTORY.read_bytes()
+        rows = accounts.read_trades()
+        key = web.trade_id(rows[1])
+        req = self.post(key, "첫 매수\r\n<확인>")
+        req.redirect.assert_called_once_with(f"{web.JOURNAL_PATH}?acct=1&market=USD&saved={key}#order-{key}")
+        self.assertIn("첫 매수\n&lt;확인&gt;", web.render_journal(rows, {}))
+        self.assertNotIn("첫 매수", web.render_journal(rows, {"acct": ["2"]}))
+        self.post(key, "수정")
+        self.assertEqual(web.read_notes(), {key: "수정"})
+        self.post(key, "")
+        self.assertEqual(web.read_notes(), {})
+        self.assertEqual(accounts.HISTORY.read_bytes(), original)
+
+    def test_note_validation(self):
+        trader.log_trade("1", "buy", "QLD", "QLD", 2, 41, 29, "주문 접수 123", False)
+        key = web.trade_id(accounts.read_trades()[0])
+        self.post(key, "test", signed_in=False).send_error.assert_called_once_with(403)
+        self.post(key, "test", token="wrong").send_error.assert_called_once_with(403)
+        self.post("missing", "test").send_error.assert_called_once_with(404)
+        self.post(key, "가" * 2001).send_error.assert_called_once_with(400)
+        self.assertFalse(web.NOTE_DB.exists())
 
     def test_auto_record_and_filters(self):
         trader.log_trade("1", "buy", "QLD", "QLD", 2, 41.25, 29.1, "주문 접수 123", False,

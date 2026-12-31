@@ -1,4 +1,9 @@
 import argparse
+from contextlib import closing
+import hashlib
+import json
+import secrets
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from getpass import GetPassWarning, getpass
 from html import escape
@@ -671,7 +676,7 @@ def render(mode, view, error, acct=DEFAULT_BALANCE_ACCOUNT):
 <label>계좌<select name="acct">{acct_options}</select></label>
 <button type="submit">조회</button>
 <a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
-<a class="btn" href="{HISTORY_PATH}">자동매매 이력</a>
+
 <a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
 {sections}</main></body></html>"""
 
@@ -786,7 +791,7 @@ def render_rules(status=None, status_error=None):
 <main class="rules"><h1>자동매매 원칙</h1><p class="subtitle">미국장과 국내장 모두 일봉 RSI({trader.RSI_PERIOD})를 기준으로 단계별 매수와 전량 매도를 판단합니다.</p>
 <form method="get" action="{BALANCE_PATH}" style="margin-bottom:22px">
 <a class="btn" href="{BALANCE_PATH}">계좌 잔액·현황</a><a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
-<a class="btn" href="{HISTORY_PATH}">자동매매 이력</a></form>
+</form>
 <div class="markets">{market_rules(False)}{market_rules(True)}</div>
 <section class="panel"><h2>단계별 매수</h2>
 <p>직전 RSI가 기준보다 높고 이번 RSI가 기준 이하이면 해당 단계를 실행합니다. 시장과 계좌별로 이미 매수한 단계는 전량 매도 후 초기화될 때까지 건너뜁니다.</p>
@@ -797,7 +802,7 @@ def render_rules(status=None, status_error=None):
 두 계좌에서 각 시장의 모든 보유 종목을 매도 가능 수량만큼 주문합니다. 현재 매수 목록에서 빠진 종목도 포함합니다.</section>
 {status_panel(status, status_error)}
 <section class="panel"><h2>주문과 알림</h2><p>각 시장의 거래일과 실행 시간을 확인합니다. 미국장은 서머타임에 따라 한국 기준 실행 시각이 달라집니다.</p>
-같은 날 같은 계좌·종목·방향의 중복 주문을 차단합니다. 주문 요청은 자동 재전송하지 않습니다. 결과는 카카오톡과 자동매매 이력에서 확인할 수 있습니다.</section>
+같은 날 같은 계좌·종목·방향의 중복 주문을 차단합니다. 주문 요청은 자동 재전송하지 않습니다. 결과는 카카오톡과 주식 매매일지에서 확인할 수 있습니다.</section>
 </main></body></html>"""
 
 
@@ -816,10 +821,62 @@ def journal_reason(row):
     return f"{signal} {reading} · 상세 신호 기록 없음"
 
 
+NOTE_DB = Path(__file__).with_name("journal_notes.sqlite3")
+NOTE_TOKEN = secrets.token_urlsafe(32)
+NOTE_LIMIT = 2000
+
+
+def trade_id(row):
+    # 기존 이력도 파일 순서나 조회 조건과 무관하게 같은 주문에 연결합니다.
+    data = json.dumps(row, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def journal_rows(rows):
+    return [r for r in rows if isinstance(r, dict) and r.get("account") in ACCOUNTS
+            and r.get("side") in ("buy", "sell") and r.get("time") and r.get("mode") != "mock"]
+
+
+def read_notes():
+    if not NOTE_DB.exists():
+        return {}
+    with closing(sqlite3.connect(NOTE_DB)) as db:
+        return dict(db.execute("SELECT trade_id, note FROM notes"))
+
+
+def save_note(key, note):
+    with closing(sqlite3.connect(NOTE_DB)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS notes (trade_id TEXT PRIMARY KEY, note TEXT NOT NULL)")
+        if note:
+            db.execute("INSERT OR REPLACE INTO notes VALUES (?, ?)", (key, note))
+        else:
+            db.execute("DELETE FROM notes WHERE trade_id = ?", (key,))
+
+
+def journal_url(query):
+    fields = {k: query[k][0] for k in ("month", "acct", "market", "side") if query.get(k, [""])[0]}
+    return JOURNAL_PATH + ("?" + urlencode(fields) if fields else "")
+
+
+def note_editor(key, note, action):
+    return f"""<div class="opinion">
+{f'<div class="memo"><b>내 의견</b><p>{e(note)}</p></div>' if note else ''}
+<details><summary>{"의견 수정" if note else "+ 내 의견 작성"}</summary>
+<form method="post" action="{e(action)}">
+<input type="hidden" name="token" value="{NOTE_TOKEN}">
+<input type="hidden" name="trade" value="{key}">
+<label>내 의견<textarea name="note" rows="4" maxlength="{NOTE_LIMIT}"
+placeholder="매매 판단과 다음에 확인할 점을 남겨보세요.">{e(note)}</textarea></label>
+<button type="submit">의견 저장</button><small>최대 {NOTE_LIMIT:,}자 · 내용을 비워 저장하면 삭제됩니다.</small>
+</form></details></div>"""
+
+
 def render_journal(rows, query):
     """주문 이력을 날짜별로 묶습니다. 조회하거나 새로고침할 때 주문 기록을 추가하지 않습니다."""
-    rows = [r for r in rows if isinstance(r, dict) and r.get("account") in ACCOUNTS
-            and r.get("side") in ("buy", "sell") and r.get("time") and r.get("mode") != "mock"]
+    rows = journal_rows(rows)
+    notes = read_notes()
+    action = journal_url(query)
+    saved = query.get("saved", [""])[0]
     months = sorted({r["time"][:7] for r in rows}, reverse=True)
     filters = [
         ("month", "기간", {m: m for m in months}, lambda r: r["time"][:7]),
@@ -850,14 +907,16 @@ def render_journal(rows, query):
         symbol = row.get("symbol", "")
         name = row.get("name") or symbol
         code = f" · {symbol}" if name != symbol else ""
-        entry = f"""<article class="entry">
+        key = trade_id(row)
+        feedback = '<small role="status">의견을 저장했습니다.</small>' if saved == key else ""
+        entry = f"""<article class="entry" id="order-{key}">
 <div><span class="side {side}">{"매수" if side == "buy" else "매도"}</span>
 <strong>{e(name)}{e(code)}</strong></div>
 <div class="amount"><strong>{money(amount)}</strong><small>{number(row["qty"])}주 × {money(row["price"])}</small></div>
 <small>{e(row["time"][11:])} · {"미국" if us else "국내"} · {e(row.get("label") or ACCOUNTS[row["account"]]["label"])}</small>
 <div class="reason">{e(journal_reason(row))}</div>
 <details><summary class="tag {"ok" if row.get("ok") else "fail"}">{"주문 접수" if row.get("ok") else "접수 확인 필요"} ▾</summary>
-<small>{e(row.get("result"))}</small></details></article>"""
+<small>{e(row.get("result"))}</small></details>{note_editor(key, notes.get(key, ""), action)}{feedback}</article>"""
         days.setdefault(row["time"][:10], []).append(entry)
     blocks = "".join(f'<section><div class="result-title"><h2>{e(day)}</h2>'
                      f'<span class="count">{len(days[day])}건</span></div>{"".join(days[day])}</section>'
@@ -874,7 +933,14 @@ def render_journal(rows, query):
 <title>주식 매매일지 | stockAuto</title><style>{STYLE}
 .entry {{display:grid;grid-template-columns:1fr auto;gap:6px 16px;border-top:1px solid var(--line);padding:18px 20px;overflow-wrap:anywhere}}
 .entry .amount {{grid-column:2;grid-row:1/3;text-align:right;font-variant-numeric:tabular-nums}}
-.entry .reason,.entry details {{grid-column:1/-1}}
+.entry .reason,.entry details,.opinion,.entry [role=status] {{grid-column:1/-1}}
+.entry:target {{scroll-margin-top:20px;box-shadow:inset 3px 0 var(--accent)}}
+.opinion summary,.entry [role=status] {{color:var(--accent);font-weight:700;font-size:14px}}
+.opinion form {{margin:10px 0 0;padding:12px;align-items:center}}
+.opinion label {{flex:1 0 100%;min-width:0}}
+.opinion textarea {{width:100%;resize:vertical;font:inherit;font-size:16px;color:var(--ink);background:var(--input);border:1px solid var(--input-line);border-radius:8px;padding:10px}}
+.memo {{background:var(--chip);border-radius:10px;padding:12px;margin:6px 0}}
+.memo p {{white-space:pre-wrap;margin:4px 0 0}}
 .entry .reason {{font-size:14px;margin:4px 0}}
 .entry summary {{cursor:pointer;list-style:none}}
 .entry details small {{margin-top:6px}}
@@ -887,52 +953,8 @@ def render_journal(rows, query):
 <p class="subtitle">자동매매 주문을 한국시간 기준으로 기록합니다. 합계는 접수된 주문의 지정가 기준이며 실제 체결 내역은 나무 앱에서 확인하세요.</p>
 <form action="{JOURNAL_PATH}" method="get">{"".join(controls)}<button type="submit">조회</button>
 <a class="btn" href="{JOURNAL_PATH}">초기화</a><a class="btn" href="{BALANCE_PATH}">잔고</a>
-<a class="btn" href="{HISTORY_PATH}">자동매매 이력</a><a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
-{stats}{blocks}</main></body></html>"""
-
-
-def render_history(rows, acct):
-    """자동매매 이력 화면. acct가 "0"이면 전체 계좌."""
-    options = '<option value="0">전체</option>' + "".join(
-        f'<option value="{key}" {"selected" if key == acct else ""}>{e(info["label"])}</option>'
-        for key, info in ACCOUNTS.items() if info["auto"])
-    body = "".join(
-        f'<tr><td>{e(r.get("time"))}</td><td>{e(r.get("label"))}'
-        f'<small>{"모의" if r.get("mode") == "mock" else "실계좌"}</small></td>'
-        f'<td><span class="side {"buy" if r.get("side") == "buy" else "sell"}">'
-        f'{"매수" if r.get("side") == "buy" else "매도"}</span></td>'
-        f'<td><strong>{e(r.get("name"))}</strong><small>{e(r.get("symbol"))}</small></td>'
-        f'<td class="numeric">{number(r.get("qty"))}</td><td class="numeric">{usd(r.get("price")) if r.get("currency") == "USD" else won(r.get("price"))}</td>'
-        f'<td class="numeric">{number(r.get("rsi"))}</td>'
-        f'<td><span class="tag {"ok" if r.get("ok") else "fail"}">{e(r.get("result"))}</span></td></tr>'
-        for r in rows)
-    if rows:
-        content = ('<div class="table-wrap" role="region" aria-label="자동매매 이력" tabindex="0"><table>'
-                   '<thead><tr><th scope="col">시각</th><th scope="col">계좌</th><th scope="col">구분</th>'
-                   '<th scope="col">종목</th><th scope="col">수량</th><th scope="col">주문가</th>'
-                   '<th scope="col">RSI(14)</th><th scope="col">결과</th></tr></thead><tbody>'
-                   + body + "</tbody></table></div>")
-    else:
-        content = '<div class="empty">자동매매 주문 이력이 없습니다.</div>'
-    return f"""<!doctype html>
-<html lang="ko" data-theme="{VIEW['theme']}">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{pwa_head()}
-<title>자동매매 이력 | stockAuto</title>
-<style>
-{STYLE}
-</style></head>
-<body>
-<header><div class="top"><span class="brand">stockAuto</span><span class="right"><span class="env">자동매매 이력 · 조회 전용</span>{theme_link()}{logout_link()}</span></div></header>
-<main><h1>자동매매 이력</h1><p class="subtitle">RSI(14) 자동 매수·매도가 낸 주문 기록입니다. 체결 여부는 주문 내역에서 확인하세요.</p>
-<form method="get" action="{HISTORY_PATH}">
-<label>계좌<select name="acct">{options}</select></label>
-<button type="submit">조회</button>
-<a class="btn" href="{BALANCE_PATH}">계좌 잔액·현황</a>
-<a class="btn" href="{JOURNAL_PATH}">주식 매매일지</a>
 <a class="btn" href="{RULES_PATH}">매매 원칙</a></form>
-<section aria-labelledby="result"><div class="result-title"><h2 id="result">이력</h2><span class="count">{len(rows):,}건</span></div>
-{content}</section></main></body></html>"""
+{stats}{blocks}</main></body></html>"""
 
 
 class SingleServer(HTTPServer):
@@ -963,7 +985,7 @@ def handler_for(mode, brokers):
             self.send_header("Location", location)
             self.send_header("Cache-Control", "no-store")
             # Lax: 다른 사이트(AX Works 모음 페이지, 메신저 링크 등)에서 눌러 들어올 때도 로그인 쿠키가 전달됩니다.
-            # Strict면 그런 이동에서는 쿠키가 빠져 매번 비밀번호를 다시 묻게 됩니다. 이 앱은 조회 전용이라 Lax로도 안전합니다.
+            # Strict면 그런 이동에서는 쿠키가 빠져 매번 비밀번호를 다시 묻게 됩니다. 의견 저장 시에는 별도로 요청 토큰을 검증합니다.
             flags = "Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self.secure() else "")
             if session:
                 self.send_header("Set-Cookie", f"{webauth.COOKIE}={session}; Max-Age={webauth.SESSION_SECONDS}; {flags}")
@@ -982,11 +1004,49 @@ def handler_for(mode, brokers):
             self.end_headers()
             self.wfile.write(body)
 
+        def post_note(self, target):
+            who, _ = (webauth.check_identity(self.headers, self.client_address[0])
+                      if webauth.identity_enabled() else (None, None))
+            if not who and (webauth.identity_enabled() or webauth.enabled()):
+                if not webauth.password_mode() or not webauth.valid_token(self.cookies().get(webauth.COOKIE, "")):
+                    self.send_error(403)
+                    return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if not 0 < length <= 32768:
+                self.send_error(413)
+                return
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=True)
+            if not secrets.compare_digest(form.get("token", [""])[0].encode(), NOTE_TOKEN.encode()):
+                self.send_error(403)
+                return
+            key = form.get("trade", [""])[0]
+            note = form.get("note", [""])[0].replace("\r\n", "\n").strip()
+            if "note" not in form or len(note) > NOTE_LIMIT:
+                self.send_error(400)
+                return
+            if not any(trade_id(row) == key for row in journal_rows(read_trades())):
+                self.send_error(404)
+                return
+            try:
+                save_note(key, note)
+            except sqlite3.Error:
+                self.send_error(500)
+                return
+            query = parse_qs(target.query)
+            url = journal_url(query)
+            self.redirect(url + ("&" if "?" in url else "?") + f"saved={key}#order-{key}")
+
         def do_POST(self):
             if not self.host_ok():
                 self.send_error(403)
                 return
             target = urlsplit(self.path)
+            if target.path == JOURNAL_PATH:
+                self.post_note(target)
+                return
             if target.path != LOGIN_PATH or not webauth.password_mode():
                 self.send_error(404)
                 return
@@ -1076,10 +1136,7 @@ def handler_for(mode, brokers):
                 self.respond(200, render_journal(read_trades(), query))
                 return
             if target.path == HISTORY_PATH:
-                acct = query.get("acct", ["0"])[0]
-                rows = [r for r in read_trades() if r.get("account") in ACCOUNTS
-                        and (acct in ("0", "") or r.get("account") == acct)]
-                self.respond(200, render_history(rows, acct))
+                self.redirect(journal_url(query))
                 return
             acct = query.get("acct", [DEFAULT_BALANCE_ACCOUNT])[0]
             if acct != "all" and acct not in ACCOUNTS:

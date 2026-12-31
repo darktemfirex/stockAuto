@@ -1,7 +1,7 @@
 {
   "name": "stockAuto",
   "short_name": "stockAuto",
-  "description": "RSI 자동매매 계좌 현황·이력·원칙 조회",
+  "description": "RSI 자동매매 계좌 현황·매매일지·매매 원칙",
   "lang": "ko",
   "start_url": "/stockauto/balance",
   "scope": "/stockauto/",
