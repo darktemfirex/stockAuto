@@ -65,18 +65,6 @@ async function connect(){
   }catch(error){ if(id===serial) $('message').textContent=error.message; }
 }
 $('connect').onsubmit=e=>{e.preventDefault();connect();};
-function assetTrend(trend){
-  const {start,end,first,last,low,high,points}=trend;
-  const detail = '<small>기록 '+points.length+'일 · 입출금 포함</small>';
-  if(points.length===1) return panel('총자산 추이 · 최근 1년',detail+'<p>'+esc(start)+' · '+money(first)+'</p>');
-  const coords=points.map(([x,y])=>Number(x)+','+Number(y)).join(' ');
-  const graph=`<svg class="asset-trend" viewBox="0 0 600 120" preserveAspectRatio="none" role="img"
-    aria-label="총자산 최저 ${money(low)} 최대 ${money(high)}">
-    <polyline points="${coords}" fill="none" stroke="currentColor" stroke-width="2.5"
-      vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
-  return panel('총자산 추이 · 최근 1년',detail+'<div class="'+tone(last-first)+'"><b>'+profit(last-first,first)+'</b></div>'+
-    graph+row('<small>'+esc(start)+'</small>'+money(first),'<small>'+esc(end)+'</small>'+money(last)));
-}
 function balance(data){
   let body=select('잔고계좌',{all:'전체계좌',...info.accounts},account);
   body+='<div class="stats"></div>';
@@ -87,7 +75,6 @@ function balance(data){
     <div class="stats"><div><small>평가손익</small><b>${profit(data.pnl,data.cost)}</b></div>
     <div><small>전일 대비</small><b>${data.daily?.[1]?profit(...data.daily):'—'}</b></div></div></section>`;
   }
-  if(data.trend?.points?.length) body+=assetTrend(data.trend);
   for(const [market,title] of [['kr','국내주식'],['us','미국주식']]){
     if(data.missing.includes(market)) continue;
     const list=data.positions.filter(r=>r.market===market);

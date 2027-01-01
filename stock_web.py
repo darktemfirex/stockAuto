@@ -398,9 +398,6 @@ section + section {margin-top:22px}
 .hero-stats div {background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .hero-stats span {display:block;color:var(--muted);font-size:12px;font-weight:700}
 .hero-stats strong {display:block;font-size:15px;font-variant-numeric:tabular-nums;word-break:keep-all}
-.asset-trend svg {display:block;width:100%;height:128px;margin:12px 0;color:var(--accent);overflow:visible}
-.asset-trend .axis {display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:13px}
-.asset-trend .axis span:last-child {text-align:right}
 .group {background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
 .holds {list-style:none;margin:0;padding:0}
 .hold {display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:12px 18px;border-top:1px solid var(--line)}
@@ -589,35 +586,6 @@ def error_box(message):
     return f'<div class="notice" role="alert"><strong>조회할 수 없습니다</strong><p>{e(message)}</p></div>'
 
 
-def balance_data(mode, brokers, acct):
-    if mode == "demo":
-        return {"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS}
-    view = all_accounts_view(brokers) if acct == "all" else account_view(brokers[acct])
-    try:
-        view["trend"] = snapshots.asset_trend(ALL_ACCOUNT_KEYS if acct == "all" else (acct,))
-    except OSError:
-        view["trend"] = None
-    return view
-
-
-def render_trend(trend):
-    points = trend["points"]
-    change, css = change_text(trend["last"] - trend["first"], trend["first"])
-    if len(points) == 1:
-        graph = f'<p>{trend["start"]} · {won(trend["first"])}</p>'
-    else:
-        coords = " ".join(f"{x},{y}" for x, y in points)
-        graph = (f'<strong class="{css}">{change}</strong>'
-                 f'<svg viewBox="0 0 600 120" preserveAspectRatio="none" role="img" '
-                 f'aria-label="총자산 최저 {won(trend["low"])} 최대 {won(trend["high"])}">'
-                 f'<polyline points="{coords}" fill="none" stroke="currentColor" '
-                 'stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>'
-                 f'<div class="axis"><span>{trend["start"]}<br>{won(trend["first"])}</span>'
-                 f'<span>{trend["end"]}<br>{won(trend["last"])}</span></div>')
-    return (f'<section class="hero asset-trend"><h2>총자산 추이 · 최근 1년</h2>'
-            f'<span class="hero-label">기록 {len(points)}일 · 입출금 포함</span>{graph}</section>')
-
-
 def render(mode, view, error, acct=DEFAULT_BALANCE_ACCOUNT):
     acct_options = "".join(
         f'<option value="{key}" {"selected" if key == acct else ""}>{e(info["label"])}</option>'
@@ -660,8 +628,6 @@ def render(mode, view, error, acct=DEFAULT_BALANCE_ACCOUNT):
                 f'<strong class="hero-total">{won(total)}</strong><div class="hero-stats">'
                 f'<div><span>평가손익</span><strong class="{pnl_css}">{pnl_text}</strong></div>'
                 f'<div><span>전일 대비</span><strong class="{day_css}">{day_text}</strong></div></div></section>')
-        if view.get("trend"):
-            parts.append(render_trend(view["trend"]))
         if domestic and domestic[1]:
             parts.append(hold_group(f'국내주식 <span class="count">{len(domestic[1])}종목</span>', "".join(
                 hold_item(r.get("iem_nm"), r.get("iem_cd"), r.get("itg_bnc_qty"), r.get("eal_amt"),
@@ -1168,7 +1134,9 @@ def handler_for(mode, brokers):
                     key = parse_qs(target.query).get("acct", ["all"])[0]
                     if key != "all" and key not in ACCOUNTS:
                         return self.mobile_reply(400, {})
-                    data = mobile_api.balance(balance_data(mode, brokers, key))
+                    view = ({"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS} if mode == "demo"
+                            else all_accounts_view(brokers) if key == "all" else account_view(brokers[key]))
+                    data = mobile_api.balance(view)
                 else:
                     return self.mobile_reply(404, {})
                 self.mobile_reply(200, data)
@@ -1283,7 +1251,9 @@ def handler_for(mode, brokers):
                 acct = DEFAULT_BALANCE_ACCOUNT
             data, error, http_status = None, None, 200
             try:
-                data = balance_data(mode, brokers, acct)
+                data = ({"domestic": EXAMPLE_BALANCE, "overseas": EXAMPLE_OVERSEAS} if mode == "demo"
+                        else all_accounts_view(brokers) if acct == "all"
+                        else account_view(brokers[acct]))
             except RuntimeError as exc:
                 error, http_status = str(exc), 502
             self.respond(http_status, render(mode, data, error, acct))

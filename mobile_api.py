@@ -3,8 +3,6 @@
 
 def balance(view):
     result = {"positions": [], "missing": [], "cash": {}}
-    if view.get("trend"):
-        result["trend"] = view["trend"]
     changes = view.get("changes") or {}
     for market, section, fields in (
         ("kr", "domestic", ("itg_bnc_qty", "eal_amt", "eal_pls_amt", "pft_rt")),
