@@ -7,7 +7,7 @@
 """
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +38,35 @@ def record(account, total, domestic, overseas, force=False):
                                    ts=time.time(), total=round(total), domestic=round(domestic),
                                    overseas=round(overseas)), ensure_ascii=False) + chr(10))
     return True
+
+
+def asset_trend(accounts):
+    """최근 기록일 기준 1년 이내의 일별 총자산. 전체계좌는 공통 기록일만 합산합니다."""
+    by_day = {}
+    for row in _rows():
+        if not isinstance(row, dict) or row.get("account") not in accounts:
+            continue
+        try:
+            day = date.fromisoformat(row["date"])
+            total = int(row["total"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        # 기록은 추가 순서로 저장되므로 같은 날 마지막 조회를 사용합니다.
+        by_day.setdefault(day, {})[row["account"]] = total
+    days = sorted(day for day, values in by_day.items() if all(key in values for key in accounts))
+    if not days:
+        return None
+    end = days[-1]
+    cutoff = end.replace(year=end.year - 1, day=28 if (end.month, end.day) == (2, 29) else end.day)
+    days = [day for day in days if day > cutoff]
+    totals = [sum(by_day[day][key] for key in accounts) for day in days]
+    low, high = min(totals), max(totals)
+    span = (end - days[0]).days
+    points = [[round(600 * (day - days[0]).days / span, 2) if span else 300,
+               round(120 * (high - value) / (high - low), 2) if high != low else 60]
+              for day, value in zip(days, totals)]
+    return dict(start=days[0].isoformat(), end=end.isoformat(), first=totals[0], last=totals[-1],
+                low=low, high=high, points=points)
 
 
 def previous(account):
