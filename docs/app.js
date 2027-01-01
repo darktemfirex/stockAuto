@@ -174,5 +174,11 @@ async function load(page){
 }
 document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>load(b.dataset.view));
 $('refresh').onclick=()=>load(view);
-$('host').value=localStorage.getItem(key)||'';
+// A private launch link can provision the server without publishing its address.
+const launch = new URLSearchParams(location.hash.slice(1));
+const initialServer = launch.get('server');
+if (initialServer) {
+  history.replaceState(null, '', location.pathname + location.search);
+}
+$('host').value=initialServer || localStorage.getItem(key) || '';
 if($('host').value) connect();
